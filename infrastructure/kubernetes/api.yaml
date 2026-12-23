@@ -1,0 +1,54 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: church-connect
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: church-connect-api
+  namespace: church-connect
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: church-connect-api
+  template:
+    metadata:
+      labels:
+        app: church-connect-api
+    spec:
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: api
+          image: ghcr.io/example-org/church-connect-api:0.1.0
+          ports:
+            - containerPort: 4000
+          envFrom:
+            - secretRef:
+                name: church-connect-api-secrets
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: 4000
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: 4000
+            initialDelaySeconds: 15
+            periodSeconds: 20
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: church-connect-api
+  namespace: church-connect
+spec:
+  selector:
+    app: church-connect-api
+  ports:
+    - port: 4000
+      targetPort: 4000

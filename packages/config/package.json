@@ -1,0 +1,10 @@
+{
+  "name": "@church-connect/config",
+  "version": "0.1.0",
+  "private": true,
+  "files": ["tsconfig.node.json", "tsconfig.next.json"],
+  "exports": {
+    "./tsconfig.node.json": "./tsconfig.node.json",
+    "./tsconfig.next.json": "./tsconfig.next.json"
+  }
+}

@@ -1,0 +1,10 @@
+packages:
+  - "apps/*"
+  - "packages/*"
+minimumReleaseAgeExclude:
+  - "@nestjs/common@11.2.15"
+  - "@nestjs/core@11.2.15"
+  - "@nestjs/platform-express@11.2.15"
+allowBuilds:
+  esbuild: true
+  "@scarf/scarf": false

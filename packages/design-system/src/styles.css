@@ -1,0 +1,51 @@
+:root {
+  --cc-primary: #0b1f3a;
+  --cc-primary-dark: #071529;
+  --cc-primary-soft: #163156;
+  --cc-secondary: #1e3a5f;
+  --cc-accent: #c69c4a;
+  --cc-accent-soft: #f5ecda;
+  --cc-surface: #ffffff;
+  --cc-canvas: #f4f6f9;
+  --cc-surface-muted: #edf1f6;
+  --cc-border: #dde3ec;
+  --cc-text: #102033;
+  --cc-text-muted: #52637a;
+  --cc-success: #1a7a54;
+  --cc-success-soft: #e6f5ee;
+  --cc-warning: #b47412;
+  --cc-warning-soft: #fdf4e3;
+  --cc-danger: #b42318;
+  --cc-danger-soft: #feeceb;
+  --cc-info: #1d5b8f;
+  --cc-info-soft: #e8f2fa;
+  --cc-font-sans: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --cc-font-display: "Georgia", "Iowan Old Style", "Times New Roman", serif;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--cc-canvas);
+  color: var(--cc-text);
+  font-family: var(--cc-font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+a {
+  color: inherit;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+}

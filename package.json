@@ -1,0 +1,28 @@
+{
+  "name": "church-connect",
+  "version": "0.1.0",
+  "private": true,
+  "description": "CHURCH CONNECT — Multi-tenant church management, member engagement, and digital ministry platform.",
+  "packageManager": "pnpm@12.18.0",
+  "engines": {
+    "node": ">=22.0.0",
+    "pnpm": ">=10.0.0"
+  },
+  "scripts": {
+    "dev": "turbo run dev",
+    "build": "turbo run build",
+    "typecheck": "turbo run typecheck",
+    "test": "turbo run test",
+    "lint": "turbo run lint",
+    "clean": "turbo run clean",
+    "db:migrate": "pnpm --filter @church-connect/database migrate",
+    "db:seed": "pnpm --filter @church-connect/database seed",
+    "db:seed:demo": "pnpm --filter @church-connect/database seed:demo",
+    "db:verify-rls": "pnpm --filter @church-connect/database verify:rls"
+  },
+  "devDependencies": {
+    "turbo": "^2.5.4",
+    "typescript": "^5.8.3",
+    "@types/node": "^22.15.29"
+  }
+}

@@ -1,0 +1,42 @@
+{
+  "name": "@church-connect/database",
+  "version": "0.1.0",
+  "private": true,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "default": "./dist/testing.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "migrate": "node dist/migrate.js",
+    "seed": "node dist/seed.js",
+    "seed:demo": "node dist/seed-demo.js",
+    "verify:rls": "node dist/verify-rls.js",
+    "test": "vitest run",
+    "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\""
+  },
+  "dependencies": {
+    "@church-connect/auth": "workspace:*",
+    "@church-connect/permissions": "workspace:*",
+    "@church-connect/types": "workspace:*",
+    "drizzle-orm": "^0.45.4",
+    "pg": "^8.16.3"
+  },
+  "devDependencies": {
+    "@church-connect/config": "workspace:*",
+    "@electric-sql/pglite": "^0.6.4",
+    "@types/node": "^22.15.29",
+    "@types/pg": "^8.15.4",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.7"
+  }
+}

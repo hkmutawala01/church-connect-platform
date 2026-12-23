@@ -1,0 +1,79 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: church_connect
+      POSTGRES_USER: ${POSTGRES_USER:-church_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-admin-password}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-church_admin} -d church_connect"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - valkeydata:/data
+    command: ["valkey-server", "--appendonly", "yes"]
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:3.80
+    restart: unless-stopped
+    command: ["server", "-s3", "-s3.port=8333", "-dir=/data"]
+    ports:
+      - "8333:8333"
+      - "9333:9333"
+    volumes:
+      - seaweeddata:/data
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.1
+    restart: unless-stopped
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN:-admin}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-change-me-kc-password}
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://postgres:5432/church_connect
+      KC_DB_USERNAME: ${POSTGRES_USER:-church_admin}
+      KC_DB_PASSWORD: ${POSTGRES_PASSWORD:-change-me-admin-password}
+    ports:
+      - "8080:8080"
+    volumes:
+      - ../keycloak/realm-church-connect.json:/opt/keycloak/data/import/realm-church-connect.json:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ../monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+  grafana:
+    image: grafana/grafana:11.5.2
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-change-me-grafana-password}
+    ports:
+      - "3010:3000"
+    depends_on:
+      - prometheus
+
+volumes:
+  pgdata:
+  valkeydata:
+  seaweeddata:
