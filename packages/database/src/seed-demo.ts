@@ -85,6 +85,29 @@ async function main() {
          ON CONFLICT (tenant_id, code) DO NOTHING`,
         [tenantBId],
       );
+      const profPlan = await tx.query<{ id: string }>(
+        "SELECT id FROM subscription_plans WHERE code = 'professional' LIMIT 1",
+      );
+      if (profPlan.rows[0]) {
+        const subExists = await tx.query('SELECT id FROM tenant_subscriptions WHERE tenant_id = $1 LIMIT 1', [tenantBId]);
+        if (subExists.rows.length === 0) {
+          await tx.query(
+            "INSERT INTO tenant_subscriptions (tenant_id, plan_id, status) VALUES ($1, $2, 'active')",
+            [tenantBId, profPlan.rows[0].id],
+          );
+        }
+      }
+      for (const acc of [
+        { code: '1000', name: 'Cash & Bank Clearing', type: 'asset' },
+        { code: '4000', name: 'Tithes & Offerings Income', type: 'income' },
+      ]) {
+        await tx.query(
+          `INSERT INTO accounts (tenant_id, account_code, name, account_type, currency)
+           VALUES ($1, $2, $3, $4, 'KES')
+           ON CONFLICT (tenant_id, account_code) DO NOTHING`,
+          [tenantBId, acc.code, acc.name, acc.type],
+        );
+      }
     });
 
     console.log('Demo seed complete (Grace Fellowship Demo + platform operator).');
