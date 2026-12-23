@@ -22,7 +22,7 @@ spec:
         runAsNonRoot: true
       containers:
         - name: api
-          image: ghcr.io/example-org/church-connect-api:0.1.0
+          image: ghcr.io/hkmutawala01/church-connect-api:0.1.0
           ports:
             - containerPort: 4000
           envFrom:

@@ -1,0 +1,193 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: church-connect-web
+  namespace: church-connect
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: church-connect-web
+  template:
+    metadata:
+      labels:
+        app: church-connect-web
+    spec:
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: web
+          image: ghcr.io/hkmutawala01/church-connect-web:0.1.0
+          ports:
+            - containerPort: 3000
+          env:
+            - name: NEXT_PUBLIC_API_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: church-connect-config
+                  key: api_public_url
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 3000
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 3000
+            initialDelaySeconds: 15
+            periodSeconds: 20
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: church-connect-web
+  namespace: church-connect
+spec:
+  selector:
+    app: church-connect-web
+  ports:
+    - port: 3000
+      targetPort: 3000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: church-connect-admin
+  namespace: church-connect
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: church-connect-admin
+  template:
+    metadata:
+      labels:
+        app: church-connect-admin
+    spec:
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: admin
+          image: ghcr.io/hkmutawala01/church-connect-admin:0.1.0
+          ports:
+            - containerPort: 3000
+          env:
+            - name: NEXT_PUBLIC_API_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: church-connect-config
+                  key: api_public_url
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 3000
+            initialDelaySeconds: 10
+            periodSeconds: 15
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: church-connect-admin
+  namespace: church-connect
+spec:
+  selector:
+    app: church-connect-admin
+  ports:
+    - port: 3001
+      targetPort: 3000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: church-connect-pastor
+  namespace: church-connect
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: church-connect-pastor
+  template:
+    metadata:
+      labels:
+        app: church-connect-pastor
+    spec:
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: pastor
+          image: ghcr.io/hkmutawala01/church-connect-pastor:0.1.0
+          ports:
+            - containerPort: 3000
+          env:
+            - name: NEXT_PUBLIC_API_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: church-connect-config
+                  key: api_public_url
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 3000
+            initialDelaySeconds: 10
+            periodSeconds: 15
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: church-connect-pastor
+  namespace: church-connect
+spec:
+  selector:
+    app: church-connect-pastor
+  ports:
+    - port: 3002
+      targetPort: 3000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: church-connect-platform-console
+  namespace: church-connect
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: church-connect-platform-console
+  template:
+    metadata:
+      labels:
+        app: church-connect-platform-console
+    spec:
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: platform-console
+          image: ghcr.io/hkmutawala01/church-connect-platform-console:0.1.0
+          ports:
+            - containerPort: 3000
+          env:
+            - name: NEXT_PUBLIC_API_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: church-connect-config
+                  key: api_public_url
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 3000
+            initialDelaySeconds: 10
+            periodSeconds: 15
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: church-connect-platform-console
+  namespace: church-connect
+spec:
+  selector:
+    app: church-connect-platform-console
+  ports:
+    - port: 3003
+      targetPort: 3000

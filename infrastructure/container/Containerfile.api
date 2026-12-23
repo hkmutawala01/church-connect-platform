@@ -1,7 +1,7 @@
 FROM node:22-alpine AS builder
 WORKDIR /app
 RUN corepack enable && corepack prepare pnpm@12.18.0 --activate
-COPY package.json pnpm-workspace.yaml turbo.json tsconfig.base.json ./
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml turbo.json tsconfig.base.json ./
 COPY packages/config/package.json packages/config/
 COPY packages/types/package.json packages/types/
 COPY packages/validation/package.json packages/validation/
@@ -9,7 +9,7 @@ COPY packages/permissions/package.json packages/permissions/
 COPY packages/auth/package.json packages/auth/
 COPY packages/database/package.json packages/database/
 COPY apps/api/package.json apps/api/
-RUN pnpm install --frozen-lockfile || pnpm install
+RUN pnpm install --frozen-lockfile
 COPY packages ./packages
 COPY apps/api ./apps/api
 RUN pnpm --filter @church-connect/api... build

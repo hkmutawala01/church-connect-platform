@@ -1,0 +1,37 @@
+{
+  "title": "CHURCH CONNECT — API Overview",
+  "uid": "church-connect-api-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "panels": [
+    {
+      "id": 1,
+      "title": "Process Resident Memory (bytes)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [{ "expr": "church_connect_process_resident_memory_bytes", "refId": "A" }]
+    },
+    {
+      "id": 2,
+      "title": "Node.js Event Loop Lag (seconds)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [{ "expr": "church_connect_nodejs_eventloop_lag_seconds", "refId": "A" }]
+    },
+    {
+      "id": 3,
+      "title": "CPU Usage (seconds total rate)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [{ "expr": "rate(church_connect_process_cpu_seconds_total[5m])", "refId": "A" }]
+    },
+    {
+      "id": 4,
+      "title": "Heap Used (bytes)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [{ "expr": "church_connect_nodejs_heap_size_used_bytes", "refId": "A" }]
+    }
+  ]
+}

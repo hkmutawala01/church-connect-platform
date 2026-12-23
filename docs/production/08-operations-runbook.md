@@ -36,11 +36,21 @@ Default local ports:
 
 ## 2. Production Deployment Architecture
 
-- Container images built from `infrastructure/container/Containerfile.*` (multi-stage, non-root runtime user).
+- Container images built from `infrastructure/container/Containerfile.api` (reproducible `--frozen-lockfile`) and `infrastructure/container/Containerfile.web` (`--build-arg APP_NAME=<web|admin|pastor|platform-console>`), all multi-stage non-root runtime users.
 - CI pipeline defined in `.woodpecker.yml` (install, typecheck, test, RLS verification, build).
-- Cluster orchestration manifests under `infrastructure/kubernetes/`.
+- Cluster orchestration manifests under `infrastructure/kubernetes/` (`kustomization.yaml`, `api.yaml`, `web-apps.yaml`, `network-policy.yaml`).
 - Infrastructure provisioning templates under `infrastructure/opentofu/`.
-- Observability stack under `infrastructure/monitoring/` (Prometheus, OpenTelemetry Collector, Grafana dashboards).
+- Observability stack under `infrastructure/monitoring/` (`prometheus.yml`, `otel-collector.yaml`, `grafana-dashboard.json`).
+- Automated backup and restore script at `infrastructure/scripts/backup-and-verify.sh`.
+
+### Production-Mode Smoke Test Checklist
+Executed against real PostgreSQL 18 using a non-owner runtime login role (`NOSUPERUSER NOBYPASSRLS IN ROLE app_runtime`) with `NODE_ENV=production`:
+- `GET /health/live` -> `200` with `X-Request-Id` correlation header
+- `GET /health/ready` -> `200` (`database: "up"`)
+- `GET /metrics` -> `200` (`church_connect_*` Prometheus series)
+- `GET /api/docs/` -> `200` (OpenAPI documentation UI)
+- `GET /api/v1/public/hkm-ministries/site` -> `200` (tenant branding + funds + `mpesa: "pending_configuration"`)
+- Unauthenticated `GET /api/v1/members` and `POST /api/v1/payments/mpesa/callback` -> `401`
 
 ## 3. Backup & Restoration Drill Procedure
 
