@@ -17,10 +17,10 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "migrate": "node dist/migrate.js",
-    "bootstrap:runtime": "node dist/bootstrap-runtime.js",
-    "seed": "node dist/seed.js",
-    "seed:demo": "node dist/seed-demo.js",
+    "migrate": "node --env-file-if-exists=../../.env dist/migrate.js",
+    "bootstrap:runtime": "node --env-file-if-exists=../../.env dist/bootstrap-runtime.js",
+    "seed": "node --env-file-if-exists=../../.env dist/seed.js",
+    "seed:demo": "node --env-file-if-exists=../../.env dist/seed-demo.js",
     "verify:rls": "node dist/verify-rls.js",
     "test": "vitest run",
     "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\""
