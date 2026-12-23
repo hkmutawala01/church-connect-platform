@@ -16,10 +16,21 @@ import {
 } from '@church-connect/validation';
 import { AuditService } from '../common/audit.service';
 import { CurrentPrincipal, RequirePermissions } from '../common/auth.guard';
+import { assertRecordBranch, branchScopeId } from '../common/branch-scope';
 import { DatabaseService } from '../common/database.service';
 import { RequireFeature } from '../common/entitlement.guard';
 import { getEnv } from '../common/env';
 import { DomainError } from '../common/errors';
+
+const PICKUP_MAX_FAILED_ATTEMPTS = 5;
+const PICKUP_LOCK_MINUTES = 15;
+
+function canViewPastorsOnlyPrayers(principal: AuthenticatedPrincipal): boolean {
+  return (
+    principal.permissions.includes('pastoral:cases:read') ||
+    ['senior_pastor', 'assistant_pastor', 'branch_pastor'].includes(principal.activeRoleSlug ?? '')
+  );
+}
 
 function requireTenantId(principal: AuthenticatedPrincipal): string {
   if (!principal.activeTenantId) {
@@ -41,11 +52,11 @@ export class CareController {
   @RequirePermissions('prayer:read')
   async listPrayers(@CurrentPrincipal() principal: AuthenticatedPrincipal) {
     const tenantId = requireTenantId(principal);
-    const canSeePastorsOnly = principal.permissions.includes('pastoral:cases:read');
+    const canSeePastorsOnly = canViewPastorsOnlyPrayers(principal);
     return this.database.withTenant(tenantId, async (tx) => {
       const res = canSeePastorsOnly
         ? await tx.query(
-            "SELECT id, tenant_id, title, body, visibility, is_anonymous, status, created_at FROM prayer_requests WHERE visibility <> 'private' ORDER BY created_at DESC LIMIT 100",
+            "SELECT id, tenant_id, title, body, visibility, is_anonymous, status, created_at FROM prayer_requests WHERE visibility = 'public_wall' OR visibility = 'prayer_team' OR visibility = 'pastors_only' ORDER BY created_at DESC LIMIT 100",
           )
         : await tx.query(
             "SELECT id, tenant_id, title, body, visibility, is_anonymous, status, created_at FROM prayer_requests WHERE visibility IN ('public_wall', 'prayer_team') ORDER BY created_at DESC LIMIT 100",
@@ -79,6 +90,31 @@ export class CareController {
     const tenantId = requireTenantId(principal);
     const { status } = updatePrayerStatusSchema.parse(body);
     return this.database.withTenant(tenantId, async (tx) => {
+      const existing = await tx.query<{ visibility: string }>(
+        'SELECT visibility FROM prayer_requests WHERE id = $1',
+        [id],
+      );
+      const prayer = existing.rows[0];
+      if (!prayer) {
+        throw new DomainError(HttpStatus.NOT_FOUND, 'PRAYER_NOT_FOUND', 'Prayer request not found.');
+      }
+      if (
+        prayer.visibility === 'private' &&
+        !principal.permissions.includes('pastoral:cases:read')
+      ) {
+        throw new DomainError(
+          HttpStatus.FORBIDDEN,
+          'PRAYER_VISIBILITY_RESTRICTED',
+          'Private prayer requests can only be managed by authorized pastoral staff.',
+        );
+      }
+      if (prayer.visibility === 'pastors_only' && !canViewPastorsOnlyPrayers(principal)) {
+        throw new DomainError(
+          HttpStatus.FORBIDDEN,
+          'PRAYER_VISIBILITY_RESTRICTED',
+          'This prayer request is restricted and cannot be managed by your role.',
+        );
+      }
       const res = await tx.query(
         'UPDATE prayer_requests SET status = $1, updated_at = NOW() WHERE id = $2 RETURNING id, title, visibility, status',
         [status, id],
@@ -96,15 +132,28 @@ export class CareController {
   async listPastoralCases(@CurrentPrincipal() principal: AuthenticatedPrincipal) {
     const tenantId = requireTenantId(principal);
     const canDecryptNotes = principal.permissions.includes('pastoral:notes:read');
+    const canSeeAllCases = canDecryptNotes || principal.activeRoleSlug === 'senior_pastor';
     return this.database.withTenant(tenantId, async (tx) => {
-      const cases = await tx.query<{
-        id: string;
-        case_type: string;
-        priority: string;
-        summary: string;
-        status: string;
-        created_at: string;
-      }>('SELECT id, case_type, priority, summary, status, created_at FROM pastoral_cases ORDER BY created_at DESC LIMIT 50');
+      const cases = canSeeAllCases
+        ? await tx.query<{
+            id: string;
+            case_type: string;
+            priority: string;
+            summary: string;
+            status: string;
+            created_at: string;
+          }>('SELECT id, case_type, priority, summary, status, created_at FROM pastoral_cases ORDER BY created_at DESC LIMIT 50')
+        : await tx.query<{
+            id: string;
+            case_type: string;
+            priority: string;
+            summary: string;
+            status: string;
+            created_at: string;
+          }>(
+            'SELECT id, case_type, priority, summary, status, created_at FROM pastoral_cases WHERE assigned_pastor_user_id = $1 ORDER BY created_at DESC LIMIT 50',
+            [principal.userId],
+          );
 
       if (!canDecryptNotes) {
         return cases.rows.map((c) => ({ ...c, notes: undefined, notesRestricted: true }));
@@ -176,10 +225,23 @@ export class CareController {
   @RequireFeature('children')
   async listChildren(@CurrentPrincipal() principal: AuthenticatedPrincipal) {
     const tenantId = requireTenantId(principal);
+    const branchId = branchScopeId(principal);
     return this.database.withTenant(tenantId, async (tx) => {
-      const res = await tx.query(
-        'SELECT id, first_name, last_name, date_of_birth, created_at FROM children ORDER BY created_at DESC LIMIT 100',
-      );
+      const res = branchId
+        ? await tx.query(
+            `SELECT c.id, c.first_name, c.last_name, c.date_of_birth, c.created_at
+             FROM children c
+             WHERE EXISTS (
+               SELECT 1 FROM classroom_assignments ca
+               INNER JOIN classrooms cr ON cr.id = ca.classroom_id
+               WHERE ca.child_id = c.id AND cr.branch_id = $1
+             )
+             ORDER BY c.created_at DESC LIMIT 100`,
+            [branchId],
+          )
+        : await tx.query(
+            'SELECT id, first_name, last_name, date_of_birth, created_at FROM children ORDER BY created_at DESC LIMIT 100',
+          );
       return res.rows;
     });
   }
@@ -195,6 +257,14 @@ export class CareController {
       : null;
 
     return this.database.withTenant(tenantId, async (tx) => {
+      const guardianRes = await tx.query<{ branch_id: string | null }>(
+        'SELECT branch_id FROM members WHERE id = $1',
+        [input.guardianMemberId],
+      );
+      if (!guardianRes.rows[0]) {
+        throw new DomainError(HttpStatus.BAD_REQUEST, 'INVALID_GUARDIAN', 'Guardian member does not exist in this tenant.');
+      }
+      assertRecordBranch(principal, guardianRes.rows[0].branch_id);
       const childRes = await tx.query<{ id: string }>(
         `INSERT INTO children (tenant_id, first_name, last_name, date_of_birth, allergies_encrypted)
          VALUES ($1, $2, $3, $4, $5) RETURNING id`,
@@ -229,10 +299,28 @@ export class CareController {
   async checkInChild(@Body() body: unknown, @CurrentPrincipal() principal: AuthenticatedPrincipal) {
     const tenantId = requireTenantId(principal);
     const input = createChildCheckinSchema.parse(body);
-    const pickupCode = randomBytes(3).toString('hex').toUpperCase();
+    const pickupCode = randomBytes(5).toString('hex').toUpperCase();
     const pickupCodeHash = sha256Hex(pickupCode);
 
     return this.database.withTenant(tenantId, async (tx) => {
+      const branchId = branchScopeId(principal);
+      if (branchId) {
+        const access = await tx.query<{ ok: boolean }>(
+          `SELECT EXISTS (
+             SELECT 1 FROM classroom_assignments ca
+             INNER JOIN classrooms cr ON cr.id = ca.classroom_id
+             WHERE ca.child_id = $1 AND cr.branch_id = $2
+           ) AS ok`,
+          [input.childId, branchId],
+        );
+        if (!access.rows[0]?.ok) {
+          throw new DomainError(
+            HttpStatus.FORBIDDEN,
+            'BRANCH_SCOPE_VIOLATION',
+            'This child is not assigned to a classroom in your branch.',
+          );
+        }
+      }
       const res = await tx.query<{ id: string }>(
         `INSERT INTO child_checkins (tenant_id, child_id, session_id, pickup_code_hash)
          VALUES ($1, $2, $3, $4) RETURNING id`,
@@ -254,13 +342,26 @@ export class CareController {
     const input = createChildCheckoutSchema.parse(body);
 
     return this.database.withTenant(tenantId, async (tx) => {
-      const ciRes = await tx.query<{ id: string; child_id: string; pickup_code_hash: string }>(
-        'SELECT id, child_id, pickup_code_hash FROM child_checkins WHERE id = $1',
+      const ciRes = await tx.query<{
+        id: string;
+        child_id: string;
+        pickup_code_hash: string;
+        failed_pickup_attempts: number;
+        pickup_locked_until: string | null;
+      }>(
+        'SELECT id, child_id, pickup_code_hash, failed_pickup_attempts, pickup_locked_until FROM child_checkins WHERE id = $1',
         [checkinId],
       );
       const checkin = ciRes.rows[0];
       if (!checkin) {
         throw new DomainError(HttpStatus.NOT_FOUND, 'CHECKIN_NOT_FOUND', 'Child check-in record not found.');
+      }
+      if (checkin.pickup_locked_until && new Date(checkin.pickup_locked_until).getTime() > Date.now()) {
+        throw new DomainError(
+          HttpStatus.TOO_MANY_REQUESTS,
+          'PICKUP_TEMPORARILY_LOCKED',
+          'Too many failed pickup code attempts. Please wait before retrying.',
+        );
       }
 
       const authRes = await tx.query<{ verification_status: string }>(
@@ -279,6 +380,19 @@ export class CareController {
       const receivedHash = Buffer.from(sha256Hex(input.pickupCode.toUpperCase()), 'utf8');
       const storedHash = Buffer.from(checkin.pickup_code_hash, 'utf8');
       if (receivedHash.length !== storedHash.length || !timingSafeEqual(receivedHash, storedHash)) {
+        const attempts = checkin.failed_pickup_attempts + 1;
+        if (attempts >= PICKUP_MAX_FAILED_ATTEMPTS) {
+          await tx.query(
+            "UPDATE child_checkins SET failed_pickup_attempts = 0, pickup_locked_until = NOW() + ($2 || ' minutes')::interval WHERE id = $1",
+            [checkinId, String(PICKUP_LOCK_MINUTES)],
+          );
+          throw new DomainError(
+            HttpStatus.TOO_MANY_REQUESTS,
+            'PICKUP_TEMPORARILY_LOCKED',
+            'Too many failed pickup code attempts. Please wait before retrying.',
+          );
+        }
+        await tx.query('UPDATE child_checkins SET failed_pickup_attempts = $1 WHERE id = $2', [attempts, checkinId]);
         throw new DomainError(HttpStatus.FORBIDDEN, 'INVALID_PICKUP_CODE', 'Pickup verification code does not match.');
       }
 
@@ -286,6 +400,10 @@ export class CareController {
         `INSERT INTO child_checkouts (tenant_id, checkin_id, picked_up_by_member_id)
          VALUES ($1, $2, $3) RETURNING *`,
         [tenantId, checkinId, input.pickedUpByMemberId],
+      );
+      await tx.query(
+        'UPDATE child_checkins SET failed_pickup_attempts = 0, pickup_locked_until = NULL WHERE id = $1',
+        [checkinId],
       );
       await this.audit.record(tx, {
         tenantId,

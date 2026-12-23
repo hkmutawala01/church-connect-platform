@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { getRoleTemplate, hasPermission } from '@church-connect/permissions';
 import { verifyWebhookToken } from '@church-connect/auth';
 import { TokenService } from './common/auth.guard';
+import { assertProductionEnvSafe } from './common/env';
 import { createRateLimitMiddleware, requestIdMiddleware } from './common/security.middleware';
 
 describe('API security & boundary controls', () => {
@@ -50,6 +51,30 @@ describe('API security & boundary controls', () => {
   it('validates webhook callback tokens with constant-time comparison', () => {
     expect(verifyWebhookToken('secret-token-value', 'secret-token-value')).toBe(true);
     expect(verifyWebhookToken('secret-token-value', 'wrong-token-value!')).toBe(false);
+  });
+
+  it('blocks production startup with placeholder secrets or OIDC misconfiguration', () => {
+    const base = {
+      NODE_ENV: 'production' as const,
+      JWT_SECRET: 'a'.repeat(64),
+      DATA_ENCRYPTION_KEY: 'b'.repeat(64),
+      AUTH_MODE: 'local' as const,
+      OIDC_ISSUER_URL: undefined,
+      OIDC_AUDIENCE: undefined,
+    };
+    expect(() => assertProductionEnvSafe(base)).not.toThrow();
+    expect(() =>
+      assertProductionEnvSafe({
+        ...base,
+        JWT_SECRET: 'replace-with-at-least-64-random-hex-characters-in-non-dev-env',
+      }),
+    ).toThrow(/JWT_SECRET/);
+    expect(() =>
+      assertProductionEnvSafe({ ...base, DATA_ENCRYPTION_KEY: 'change-me-please-change-me-please-change-me' }),
+    ).toThrow(/DATA_ENCRYPTION_KEY/);
+    expect(() =>
+      assertProductionEnvSafe({ ...base, AUTH_MODE: 'oidc', OIDC_ISSUER_URL: undefined, OIDC_AUDIENCE: undefined }),
+    ).toThrow(/OIDC_ISSUER_URL/);
   });
 
   it('attaches X-Request-Id and enforces sliding-window rate limits', () => {

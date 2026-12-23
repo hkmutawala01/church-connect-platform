@@ -1,4 +1,5 @@
-import { Controller, Get, Header, Inject } from '@nestjs/common';
+import { Controller, Get, Header, HttpStatus, Inject, Res } from '@nestjs/common';
+import type { Response } from 'express';
 import { ApiTags } from '@nestjs/swagger';
 import { collectDefaultMetrics, Registry } from 'prom-client';
 import { Public } from '../common/auth.guard';
@@ -20,10 +21,13 @@ export class HealthController {
 
   @Public()
   @Get('health/ready')
-  async ready() {
+  async ready(@Res({ passthrough: true }) res: Response) {
     const dbReady = await this.database.checkReady();
+    if (!dbReady) {
+      res.status(HttpStatus.SERVICE_UNAVAILABLE);
+    }
     return {
-      status: dbReady ? 'ready' : 'degraded',
+      status: dbReady ? 'ready' : 'not_ready',
       checks: {
         database: dbReady ? 'up' : 'down',
       },

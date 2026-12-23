@@ -2,7 +2,7 @@ import 'reflect-metadata';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { NestFactory } from '@nestjs/core';
 import type { INestApplication } from '@nestjs/common';
-import { hashPassword } from '@church-connect/auth';
+import { generateTotpCode, hashPassword } from '@church-connect/auth';
 import { type DatabaseHandle, withTenantContext } from '@church-connect/database';
 import { createEmbeddedTestDatabase } from '@church-connect/database/testing';
 import { AppModule } from './app.module';
@@ -54,7 +54,11 @@ describe('HTTP End-to-End integration suite (real NestJS + PostgreSQL FORCE RLS)
     return { status: res.status, json, text };
   }
 
-  async function createSeededUser(email: string, password: string, opts: { isPlatformOperator?: boolean; tenantId?: string; roleSlug?: string } = {}) {
+  async function createSeededUser(
+    email: string,
+    password: string,
+    opts: { isPlatformOperator?: boolean; tenantId?: string; roleSlug?: string; branchId?: string } = {},
+  ) {
     const hash = await hashPassword(password);
     const uRes = await db.query<{ id: string }>(
       'INSERT INTO users (email, password_hash, is_platform_operator, status) VALUES ($1, $2, $3, $4) RETURNING id',
@@ -78,12 +82,10 @@ describe('HTTP End-to-End integration suite (real NestJS + PostgreSQL FORCE RLS)
         opts.roleSlug,
       ]);
       await withTenantContext(db, opts.tenantId, (tx) =>
-        tx.query('INSERT INTO tenant_memberships (tenant_id, user_id, role_id, status) VALUES ($1, $2, $3, $4)', [
-          opts.tenantId,
-          userId,
-          roleRes.rows[0]!.id,
-          'active',
-        ]),
+        tx.query(
+          'INSERT INTO tenant_memberships (tenant_id, user_id, role_id, branch_id, status) VALUES ($1, $2, $3, $4, $5)',
+          [opts.tenantId, userId, roleRes.rows[0]!.id, opts.branchId ?? null, 'active'],
+        ),
       );
     }
     return userId;
@@ -234,6 +236,8 @@ describe('HTTP End-to-End integration suite (real NestJS + PostgreSQL FORCE RLS)
     });
     expect(reg.status).toBe(201);
     memberAToken = (reg.json as { tokens: { accessToken: string } }).tokens.accessToken;
+    // Public self-registration no longer auto-joins a tenant unless explicitly enabled.
+    expect((reg.json as { principal: { activeTenantId: string | null } }).principal.activeTenantId).toBeNull();
 
     // Member cannot read admin dashboard or create members
     expect((await apiFetch('/api/v1/dashboard/admin', { token: memberAToken })).status).toBe(403);
@@ -408,9 +412,9 @@ describe('HTTP End-to-End integration suite (real NestJS + PostgreSQL FORCE RLS)
 
     // Accounts & journals
     const accRes = await apiFetch('/api/v1/finance/accounts', { token: treasurerAToken });
-    const accs = accRes.json as Array<{ id: string; account_code: string }>;
-    const cashId = accs.find((a) => a.account_code === '1000')!.id;
-    const incomeId = accs.find((a) => a.account_code === '4000')!.id;
+    const accs = accRes.json as Array<{ id: string; accountCode: string }>;
+    const cashId = accs.find((a) => a.accountCode === '1000')!.id;
+    const incomeId = accs.find((a) => a.accountCode === '4000')!.id;
 
     // Unbalanced post rejected
     const badJe = await apiFetch('/api/v1/finance/journal-entries', {
@@ -515,6 +519,15 @@ describe('HTTP End-to-End integration suite (real NestJS + PostgreSQL FORCE RLS)
       body: { guestName: 'Guest Two' },
     });
     expect((r2.json as { status: string }).status).toBe('waitlisted');
+    // Waitlisted registrants must not receive usable tickets.
+    expect((r2.json as { ticketCode: string | null }).ticketCode).toBeNull();
+    // Duplicate active registration by the same member is rejected.
+    const dupReg = await apiFetch(`/api/v1/events/${eventId}/registrations`, {
+      method: 'POST',
+      token: ownerAToken,
+      body: { memberId: memberA1Id },
+    });
+    expect(dupReg.status).toBe(409);
 
     // Ticket check-in succeeds once
     const tck = (r1.json as { ticketCode: string }).ticketCode;
@@ -823,5 +836,311 @@ describe('HTTP End-to-End integration suite (real NestJS + PostgreSQL FORCE RLS)
     expect(meta.status).toBe(200);
     expect(JSON.stringify(meta.json)).not.toContain('alice@example.org');
     expect(JSON.stringify(meta.json)).not.toContain('Confidential household assessment');
+  });
+
+  it('returns camelCase DTOs for members, services, events, and public site payloads', async () => {
+    const members = await apiFetch('/api/v1/members', { token: ownerAToken });
+    expect(members.status).toBe(200);
+    const items = (members.json as { items: Array<Record<string, unknown>> }).items;
+    expect(items.length).toBeGreaterThan(0);
+    expect(typeof items[0]!.membershipNumber).toBe('string');
+    expect(typeof items[0]!.firstName).toBe('string');
+    expect(typeof items[0]!.membershipStatus).toBe('string');
+
+    const site = await apiFetch('/api/v1/public/hkm-ministries/site');
+    expect(site.status).toBe(200);
+    const payload = site.json as {
+      services: Array<Record<string, unknown>>;
+      events: Array<Record<string, unknown>>;
+    };
+    expect(payload.services.length).toBeGreaterThan(0);
+    expect(typeof payload.services[0]!.startTime).toBe('string');
+    expect(payload.events.length).toBeGreaterThan(0);
+    expect(typeof payload.events[0]!.startsAt).toBe('string');
+
+    const services = await apiFetch('/api/v1/attendance/services', { token: ownerAToken });
+    expect(services.status).toBe(200);
+    expect(typeof (services.json as Array<Record<string, unknown>>)[0]!.startTime).toBe('string');
+  });
+
+  it('enforces branch-scoped authorization and membership invitation flow', async () => {
+    const b1 = await apiFetch('/api/v1/tenant/branches', {
+      method: 'POST',
+      token: ownerAToken,
+      body: { name: 'Branch One', code: 'BR1' },
+    });
+    const b2 = await apiFetch('/api/v1/tenant/branches', {
+      method: 'POST',
+      token: ownerAToken,
+      body: { name: 'Branch Two', code: 'BR2' },
+    });
+    expect(b1.status).toBe(201);
+    expect(b2.status).toBe(201);
+    const branch1Id = (b1.json as { id: string }).id;
+    const branch2Id = (b2.json as { id: string }).id;
+
+    const m1 = await apiFetch('/api/v1/members', {
+      method: 'POST',
+      token: ownerAToken,
+      body: { firstName: 'BranchOne', lastName: 'Member', branchId: branch1Id },
+    });
+    const m2 = await apiFetch('/api/v1/members', {
+      method: 'POST',
+      token: ownerAToken,
+      body: { firstName: 'BranchTwo', lastName: 'Member', branchId: branch2Id },
+    });
+    expect(m1.status).toBe(201);
+    expect(m2.status).toBe(201);
+
+    // Owner invites a branch-pinned secretary; invited user cannot login until accepting.
+    const invite = await apiFetch('/api/v1/tenant/memberships', {
+      method: 'POST',
+      token: ownerAToken,
+      body: { email: 'branch-secretary@e2e.local', roleSlug: 'secretary', branchId: branch1Id, status: 'invited' },
+    });
+    expect(invite.status).toBe(201);
+    const inviteToken = (invite.json as { inviteToken?: string }).inviteToken;
+    expect(inviteToken).toBeTruthy();
+
+    const earlyLogin = await apiFetch('/api/v1/auth/login', {
+      method: 'POST',
+      body: { email: 'branch-secretary@e2e.local', password: 'StrongPass123', tenantSlug: 'hkm-ministries' },
+    });
+    expect(earlyLogin.status).toBe(401);
+
+    const accepted = await apiFetch('/api/v1/auth/accept-invite', {
+      method: 'POST',
+      body: {
+        token: inviteToken,
+        password: 'StrongPass123',
+        firstName: 'Branch',
+        lastName: 'Secretary',
+      },
+    });
+    expect(accepted.status).toBe(201);
+    const secretaryToken = (accepted.json as { tokens: { accessToken: string } }).tokens.accessToken;
+    expect((accepted.json as { principal: { activeBranchId: string | null } }).principal.activeBranchId).toBe(branch1Id);
+
+    // Reusing the invite token fails.
+    const replay = await apiFetch('/api/v1/auth/accept-invite', {
+      method: 'POST',
+      body: { token: inviteToken, password: 'StrongPass123', firstName: 'Branch', lastName: 'Secretary' },
+    });
+    expect(replay.status).toBe(400);
+
+    // Branch-pinned secretary sees only branch 1 members and cannot write into branch 2.
+    const seen = await apiFetch('/api/v1/members', { token: secretaryToken });
+    expect(seen.status).toBe(200);
+    const seenBody = seen.json as { items: Array<{ branchId: string | null }>; total: number };
+    expect(seenBody.total).toBe(1);
+    expect(seenBody.items.every((m) => m.branchId === branch1Id)).toBe(true);
+
+    const crossBranchCreate = await apiFetch('/api/v1/members', {
+      method: 'POST',
+      token: secretaryToken,
+      body: { firstName: 'Cross', lastName: 'Branch', branchId: branch2Id },
+    });
+    expect(crossBranchCreate.status).toBe(403);
+    expect((crossBranchCreate.json as { code: string }).code).toBe('BRANCH_SCOPE_VIOLATION');
+
+    // Visitor follow-up across branches is blocked as well.
+    const visitorB2 = await apiFetch('/api/v1/public/hkm-ministries/visitors', {
+      method: 'POST',
+      body: { firstName: 'Other', lastName: 'Visitor' },
+    });
+    expect(visitorB2.status).toBe(201);
+    // Public visitor has no branch; branch-pinned staff cannot access unassigned branch records.
+    const crossFollowup = await apiFetch(`/api/v1/visitors/${(visitorB2.json as { id: string }).id}/followups`, {
+      method: 'POST',
+      token: secretaryToken,
+      body: { activityType: 'call', notes: 'Attempt outside branch scope' },
+    });
+    expect(crossFollowup.status).toBe(403);
+
+    // Owner can list roles/memberships.
+    const roles = await apiFetch('/api/v1/tenant/roles', { token: ownerAToken });
+    expect(roles.status).toBe(200);
+    expect((roles.json as Array<Record<string, unknown>>).some((r) => r.slug === 'secretary')).toBe(true);
+    const memberships = await apiFetch('/api/v1/tenant/memberships', { token: ownerAToken });
+    expect(memberships.status).toBe(200);
+    expect(
+      (memberships.json as Array<Record<string, unknown>>).some((m) => m.email === 'branch-secretary@e2e.local'),
+    ).toBe(true);
+  });
+
+  it('enforces prayer visibility and status update restrictions', async () => {
+    const branchPastorId = await createSeededUser('branch-pastor@e2e.local', 'StrongPass123', {
+      tenantId: tenantAId,
+      roleSlug: 'branch_pastor',
+    });
+    void branchPastorId;
+    const pLogin = await apiFetch('/api/v1/auth/login', {
+      method: 'POST',
+      body: { email: 'branch-pastor@e2e.local', password: 'StrongPass123', tenantSlug: 'hkm-ministries' },
+    });
+    expect(pLogin.status).toBe(201);
+    const pastorBranchToken = (pLogin.json as { tokens: { accessToken: string } }).tokens.accessToken;
+
+    const privateReq = await apiFetch('/api/v1/prayer-requests', {
+      method: 'POST',
+      token: ownerAToken,
+      body: { title: 'Private matter', body: 'Private prayer details', visibility: 'private' },
+    });
+    expect(privateReq.status).toBe(201);
+    const privateId = (privateReq.json as { id: string }).id;
+
+    const pastorsOnly = await apiFetch('/api/v1/prayer-requests', {
+      method: 'POST',
+      token: ownerAToken,
+      body: { title: 'Pastors only matter', body: 'Pastoral prayer details', visibility: 'pastors_only' },
+    });
+    const pastorsOnlyId = (pastorsOnly.json as { id: string }).id;
+    const prayerTeam = await apiFetch('/api/v1/prayer-requests', {
+      method: 'POST',
+      token: ownerAToken,
+      body: { title: 'Prayer team matter', body: 'Team prayer details', visibility: 'prayer_team' },
+    });
+    expect(prayerTeam.status).toBe(201);
+
+    const pastorList = await apiFetch('/api/v1/prayer-requests', { token: pastorBranchToken });
+    expect(pastorList.status).toBe(200);
+    const list = pastorList.json as Array<{ id: string; visibility: string }>;
+    expect(list.some((p) => p.visibility === 'prayer_team')).toBe(true);
+    expect(list.some((p) => p.id === pastorsOnlyId)).toBe(true);
+    expect(list.some((p) => p.id === privateId)).toBe(false);
+
+    const forbiddenUpdate = await apiFetch(`/api/v1/prayer-requests/${pastorsOnlyId}/status`, {
+      method: 'PATCH',
+      token: ownerAToken,
+      body: { status: 'praying' },
+    });
+    expect(forbiddenUpdate.status).toBe(403);
+
+    const privateUpdate = await apiFetch(`/api/v1/prayer-requests/${privateId}/status`, {
+      method: 'PATCH',
+      token: pastorBranchToken,
+      body: { status: 'praying' },
+    });
+    expect(privateUpdate.status).toBe(403);
+  });
+
+  it('requires password re-auth for MFA enrollment and rejects TOTP replay', async () => {
+    await createSeededUser('mfa@e2e.local', 'StrongPass123', { tenantId: tenantAId, roleSlug: 'church_admin' });
+    const login = await apiFetch('/api/v1/auth/login', {
+      method: 'POST',
+      body: { email: 'mfa@e2e.local', password: 'StrongPass123', tenantSlug: 'hkm-ministries' },
+    });
+    expect(login.status).toBe(201);
+    const token = (login.json as { tokens: { accessToken: string } }).tokens.accessToken;
+
+    const badEnroll = await apiFetch('/api/v1/auth/mfa/enroll', {
+      method: 'POST',
+      token,
+      body: { password: 'WrongPass123' },
+    });
+    expect(badEnroll.status).toBe(401);
+
+    const enroll = await apiFetch('/api/v1/auth/mfa/enroll', {
+      method: 'POST',
+      token,
+      body: { password: 'StrongPass123' },
+    });
+    expect(enroll.status).toBe(201);
+    const secret = (enroll.json as { secret: string }).secret;
+
+    const now = Date.now();
+    const code = generateTotpCode(secret, now);
+    const verify = await apiFetch('/api/v1/auth/mfa/verify', {
+      method: 'POST',
+      token,
+      body: { code },
+    });
+    expect(verify.status).toBe(201);
+
+    const noCode = await apiFetch('/api/v1/auth/login', {
+      method: 'POST',
+      body: { email: 'mfa@e2e.local', password: 'StrongPass123', tenantSlug: 'hkm-ministries' },
+    });
+    expect(noCode.status).toBe(401);
+    expect((noCode.json as { code: string }).code).toBe('MFA_REQUIRED');
+
+    // Same TOTP step cannot be replayed.
+    const replayLogin = await apiFetch('/api/v1/auth/login', {
+      method: 'POST',
+      body: { email: 'mfa@e2e.local', password: 'StrongPass123', tenantSlug: 'hkm-ministries', totpCode: code },
+    });
+    expect(replayLogin.status).toBe(401);
+    expect((replayLogin.json as { code: string }).code).toBe('MFA_INVALID');
+
+    const nextCode = generateTotpCode(secret, now + 30_000);
+    const goodLogin = await apiFetch('/api/v1/auth/login', {
+      method: 'POST',
+      body: {
+        email: 'mfa@e2e.local',
+        password: 'StrongPass123',
+        tenantSlug: 'hkm-ministries',
+        totpCode: nextCode,
+      },
+    });
+    expect(goodLogin.status).toBe(201);
+  });
+
+  it('rejects cross-currency donations/journals, expired entitlements, and malformed JSON cleanly', async () => {
+    const fundsRes = await apiFetch('/api/v1/finance/funds', { token: treasurerAToken });
+    expect(fundsRes.status).toBe(200);
+    const fundId = (fundsRes.json as Array<{ id: string; currency: string }>)[0]!.id;
+
+    const badDonation = await apiFetch('/api/v1/finance/donations', {
+      method: 'POST',
+      token: treasurerAToken,
+      body: {
+        fundId,
+        amount: '10.00',
+        currency: 'USD',
+        channel: 'cash',
+        reference: 'CUR-MISMATCH-1',
+      },
+    });
+    expect(badDonation.status).toBe(422);
+    expect((badDonation.json as { code: string }).code).toBe('CURRENCY_MISMATCH');
+
+    const accs = await apiFetch('/api/v1/finance/accounts', { token: treasurerAToken });
+    const accList = accs.json as Array<{ id: string; accountCode: string }>;
+    const cashId = accList.find((a) => a.accountCode === '1000')!.id;
+    const incomeId = accList.find((a) => a.accountCode === '4000')!.id;
+    const badJournal = await apiFetch('/api/v1/finance/journal-entries', {
+      method: 'POST',
+      token: treasurerAToken,
+      body: {
+        reference: 'JE-CUR-MISMATCH',
+        description: 'USD journal on KES accounts',
+        currency: 'USD',
+        entryDate: '2026-12-23',
+        postImmediately: true,
+        lines: [
+          { accountId: cashId, debit: '10.00', credit: '0.00' },
+          { accountId: incomeId, debit: '0.00', credit: '10.00' },
+        ],
+      },
+    });
+    expect(badJournal.status).toBe(422);
+    expect((badJournal.json as { code: string }).code).toBe('CURRENCY_MISMATCH');
+
+    const malformed = await fetch(`${baseUrl}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{not-valid-json',
+    });
+    expect(malformed.status).toBe(400);
+    const malformedJson = (await malformed.json()) as { code: string };
+    expect(malformedJson.code).toBe('INVALID_JSON');
+
+    // Expire Tenant B's subscription and confirm feature endpoints reject it.
+    await withTenantContext(db, tenantBId, (tx) =>
+      tx.query("UPDATE tenant_subscriptions SET period_end = NOW() - INTERVAL '1 day' WHERE tenant_id = $1", [tenantBId]),
+    );
+    const expired = await apiFetch('/api/v1/volunteers', { token: ownerBToken });
+    expect(expired.status).toBe(402);
+    expect((expired.json as { code: string }).code).toBe('SUBSCRIPTION_EXPIRED');
   });
 });

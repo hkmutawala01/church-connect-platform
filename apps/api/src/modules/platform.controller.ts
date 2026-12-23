@@ -1,6 +1,7 @@
 import { Body, Controller, Get, HttpStatus, Inject, Param, Patch, Post } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { generateOpaqueToken, sha256Hex } from '@church-connect/auth';
 import type { AuthenticatedPrincipal } from '@church-connect/types';
 import {
   createPlatformInvoiceSchema,
@@ -137,14 +138,18 @@ export class PlatformController {
     }
     const planId = planRes.rows[0].id;
 
-    const tenantRes = await this.database.query<{ id: string; created_at: string }>(
-      `INSERT INTO tenants (name, slug, status, timezone, currency, locale)
-       VALUES ($1, $2, 'active', $3, $4, $5) RETURNING id, created_at`,
-      [input.name, input.slug, input.timezone, input.currency, input.locale],
-    );
-    const tenantId = tenantRes.rows[0]!.id;
+    const tenantId = randomUUID();
+    const ownerInviteToken = input.ownerEmail ? generateOpaqueToken(32) : null;
+    const ownerEmail = input.ownerEmail?.toLowerCase() ?? null;
+    const inviteExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
 
-    await this.database.withTenant(tenantId, async (tx) => {
+    // Atomic provisioning: tenant row + all tenant-scoped defaults commit together or roll back.
+    const createdAt = await this.database.withTenant(tenantId, async (tx) => {
+      const tenantRes = await tx.query<{ created_at: string }>(
+        `INSERT INTO tenants (id, name, slug, status, timezone, currency, locale)
+         VALUES ($1, $2, $3, 'active', $4, $5, $6) RETURNING created_at`,
+        [tenantId, input.name, input.slug, input.timezone, input.currency, input.locale],
+      );
       await tx.query(
         `INSERT INTO tenant_branding (tenant_id, display_name, short_name, tagline, primary_color, secondary_color, accent_color)
          VALUES ($1, $2, $3, 'Welcome to our church community', $4, '#1E3A5F', $5)`,
@@ -188,28 +193,52 @@ export class PlatformController {
          ON CONFLICT (tenant_id, slug) DO NOTHING`,
         [tenantId, `About ${input.name}`],
       );
-      if (input.ownerEmail) {
+      if (ownerEmail) {
         const ownerRole = await tx.query<{ id: string }>(
           "SELECT id FROM roles WHERE tenant_id IS NULL AND slug = 'church_owner'",
         );
-        const userRes = await tx.query<{ id: string }>(
-          `INSERT INTO users (email, status) VALUES ($1, 'invited')
-           ON CONFLICT (email) DO UPDATE SET email = EXCLUDED.email RETURNING id`,
-          [input.ownerEmail.toLowerCase()],
+        const existingUser = await tx.query<{ id: string; status: string; password_hash: string | null }>(
+          'SELECT id, status, password_hash FROM users WHERE email = $1',
+          [ownerEmail],
         );
-        if (ownerRole.rows[0] && userRes.rows[0]) {
+        let ownerUserId: string;
+        let ownerStatus: 'active' | 'invited' = 'invited';
+        if (existingUser.rows[0]) {
+          ownerUserId = existingUser.rows[0].id;
+          if (existingUser.rows[0].status === 'active' && existingUser.rows[0].password_hash) {
+            ownerStatus = 'active';
+            await tx.query(
+              'UPDATE users SET invite_token_hash = NULL, invite_expires_at = NULL WHERE id = $1',
+              [ownerUserId],
+            );
+          } else {
+            await tx.query(
+              "UPDATE users SET status = 'invited', password_hash = NULL, invite_token_hash = $1, invite_expires_at = $2, updated_at = NOW() WHERE id = $3",
+              [sha256Hex(ownerInviteToken!), inviteExpiresAt, ownerUserId],
+            );
+          }
+        } else {
+          const userRes = await tx.query<{ id: string }>(
+            `INSERT INTO users (email, status, invite_token_hash, invite_expires_at)
+             VALUES ($1, 'invited', $2, $3) RETURNING id`,
+            [ownerEmail, sha256Hex(ownerInviteToken!), inviteExpiresAt],
+          );
+          ownerUserId = userRes.rows[0]!.id;
           await tx.query(
             `INSERT INTO user_profiles (user_id, first_name, last_name) VALUES ($1, 'Church', 'Owner')
              ON CONFLICT (user_id) DO NOTHING`,
-            [userRes.rows[0].id],
+            [ownerUserId],
           );
+        }
+        if (ownerRole.rows[0]) {
           await tx.query(
-            `INSERT INTO tenant_memberships (tenant_id, user_id, role_id, status) VALUES ($1, $2, $3, 'invited')
-             ON CONFLICT (tenant_id, user_id) DO NOTHING`,
-            [tenantId, userRes.rows[0].id, ownerRole.rows[0].id],
+            `INSERT INTO tenant_memberships (tenant_id, user_id, role_id, status) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (tenant_id, user_id) DO UPDATE SET role_id = EXCLUDED.role_id, status = EXCLUDED.status`,
+            [tenantId, ownerUserId, ownerRole.rows[0].id, ownerStatus],
           );
         }
       }
+      return tenantRes.rows[0]!.created_at;
     });
 
     await this.database.withPlatform((tx) =>
@@ -234,7 +263,8 @@ export class PlatformController {
       locale: input.locale,
       planCode: input.planCode,
       subscriptionStatus: 'trialing',
-      createdAt: tenantRes.rows[0]!.created_at,
+      createdAt,
+      ownerInviteToken: ownerInviteToken ?? undefined,
     };
   }
 
@@ -402,7 +432,7 @@ export class PlatformController {
 
   @Get('tenants/:id/export-metadata')
   @RequirePermissions('platform:tenants:read')
-  async exportTenantMetadata(@Param('id') id: string) {
+  async exportTenantMetadata(@Param('id') id: string, @CurrentPrincipal() principal: AuthenticatedPrincipal) {
     const tenantRes = await this.database.query(
       'SELECT id, name, slug, status, timezone, currency, locale, created_at FROM tenants WHERE id = $1',
       [id],
@@ -410,7 +440,7 @@ export class PlatformController {
     if (!tenantRes.rows[0]) {
       throw new DomainError(HttpStatus.NOT_FOUND, 'TENANT_NOT_FOUND', 'Tenant not found.');
     }
-    return this.database.withPlatform(async (tx) => {
+    const result = await this.database.withPlatform(async (tx) => {
       const branding = await tx.query('SELECT * FROM tenant_branding WHERE tenant_id = $1', [id]);
       const subscriptions = await tx.query(
         `SELECT ts.status, sp.code AS plan_code, ts.period_start, ts.period_end
@@ -422,6 +452,14 @@ export class PlatformController {
         'SELECT invoice_number, amount::text, currency, period_start::text, period_end::text, status FROM platform_invoices WHERE tenant_id = $1 ORDER BY created_at DESC',
         [id],
       );
+      await this.audit.record(tx, {
+        tenantId: null,
+        actorUserId: principal.userId,
+        scope: 'platform',
+        action: 'tenant.metadata_exported',
+        resourceType: 'tenant',
+        resourceId: id,
+      });
       return {
         exportedAt: new Date().toISOString(),
         scope: 'platform_commercial_metadata_only',
@@ -432,6 +470,7 @@ export class PlatformController {
         invoices: invoices.rows,
       };
     });
+    return result;
   }
 
   @Get('audit-logs')

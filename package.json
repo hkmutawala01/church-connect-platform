@@ -13,9 +13,9 @@
     "build": "turbo run build",
     "typecheck": "turbo run typecheck",
     "test": "turbo run test",
-    "lint": "turbo run lint",
     "clean": "turbo run clean",
     "db:migrate": "pnpm --filter @church-connect/database migrate",
+    "db:bootstrap-runtime": "pnpm --filter @church-connect/database bootstrap:runtime",
     "db:seed": "pnpm --filter @church-connect/database seed",
     "db:seed:demo": "pnpm --filter @church-connect/database seed:demo",
     "db:verify-rls": "pnpm --filter @church-connect/database verify:rls"

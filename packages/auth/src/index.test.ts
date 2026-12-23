@@ -7,6 +7,7 @@ import {
   hashPassword,
   verifyPassword,
   verifyTotpCode,
+  verifyTotpCodeStep,
   verifyWebhookToken,
 } from './index';
 
@@ -23,6 +24,15 @@ describe('auth crypto helpers', () => {
     const code = generateTotpCode(secret, now);
     expect(verifyTotpCode(secret, code, now)).toBe(true);
     expect(verifyTotpCode(secret, '000000', now + 600_000)).toBe(false);
+  });
+
+  it('performs replay-resistant TOTP step verification', () => {
+    const secret = generateTotpSecret();
+    const now = Date.now();
+    const code = generateTotpCode(secret, now);
+    const step = verifyTotpCodeStep(secret, code, now);
+    expect(step).not.toBeNull();
+    expect(verifyTotpCodeStep(secret, '000000', now + 600_000)).toBeNull();
   });
 
   it('encrypts and decrypts confidential pastoral fields with AES-256-GCM', () => {

@@ -10,10 +10,16 @@ import {
   hashPassword,
   sha256Hex,
   verifyPassword,
-  verifyTotpCode,
+  verifyTotpCodeStep,
 } from '@church-connect/auth';
 import type { AuthenticatedPrincipal, AuthTokens } from '@church-connect/types';
-import { loginSchema, registerSchema, switchTenantSchema } from '@church-connect/validation';
+import {
+  acceptInviteSchema,
+  loginSchema,
+  mfaEnrollSchema,
+  registerSchema,
+  switchTenantSchema,
+} from '@church-connect/validation';
 import { AuditService } from '../common/audit.service';
 import { AuthPrincipalService, CurrentPrincipal, Public, TokenService } from '../common/auth.guard';
 import { DatabaseService } from '../common/database.service';
@@ -29,6 +35,44 @@ export class AuthController {
     @Inject(AuthPrincipalService) private readonly principalService: AuthPrincipalService,
     @Inject(AuditService) private readonly audit: AuditService,
   ) {}
+
+  private async recordAuthAudit(
+    actorUserId: string | null,
+    tenantId: string | null,
+    action: string,
+    metadata: Record<string, unknown> = {},
+    resourceId: string | null = actorUserId,
+  ): Promise<void> {
+    try {
+      if (tenantId) {
+        await this.database.withTenant(tenantId, (tx) =>
+          this.audit.record(tx, {
+            tenantId,
+            actorUserId,
+            scope: 'tenant',
+            action,
+            resourceType: 'user',
+            resourceId,
+            metadata,
+          }),
+        );
+      } else {
+        await this.database.withPlatform((tx) =>
+          this.audit.record(tx, {
+            tenantId: null,
+            actorUserId,
+            scope: 'platform',
+            action,
+            resourceType: 'user',
+            resourceId,
+            metadata,
+          }),
+        );
+      }
+    } catch {
+      // Auditing a failed side-effect must not block authentication itself.
+    }
+  }
 
   private async issueSession(
     userId: string,
@@ -89,8 +133,11 @@ export class AuthController {
       [userId, input.firstName, input.lastName],
     );
 
+    // Public self-registration only joins a tenant automatically when explicitly enabled.
+    // Default posture is invitation/administrator-managed membership.
+    const selfJoinEnabled = getEnv().ALLOW_PUBLIC_TENANT_SELF_JOIN.toLowerCase() === 'true';
     let tenantId: string | null = null;
-    if (input.tenantSlug) {
+    if (input.tenantSlug && selfJoinEnabled) {
       const tRes = await this.database.query<{ id: string }>(
         "SELECT id FROM tenants WHERE slug = $1 AND status = 'active'",
         [input.tenantSlug],
@@ -107,14 +154,6 @@ export class AuthController {
                VALUES ($1, $2, $3, 'active') ON CONFLICT (tenant_id, user_id) DO NOTHING`,
               [tenantId, userId, memberRole.rows[0]!.id],
             );
-            await this.audit.record(tx, {
-              tenantId,
-              actorUserId: userId,
-              scope: 'tenant',
-              action: 'auth.registered',
-              resourceType: 'user',
-              resourceId: userId,
-            });
           });
         }
       }
@@ -122,6 +161,69 @@ export class AuthController {
 
     const principal = await this.principalService.resolvePrincipal(userId, tenantId);
     const tokens = await this.issueSession(userId, email, principal.activeTenantId, req);
+    await this.recordAuthAudit(userId, principal.activeTenantId, 'auth.registered', {
+      selfJoinedTenant: Boolean(tenantId),
+    });
+    return { tokens, principal };
+  }
+
+  @Public()
+  @Post('accept-invite')
+  async acceptInvite(@Body() body: unknown, @Req() req: Request) {
+    const input = acceptInviteSchema.parse(body);
+    const tokenHash = sha256Hex(input.token);
+    const userRes = await this.database.query<{
+      id: string;
+      email: string;
+      status: string;
+      invite_expires_at: string | null;
+    }>(
+      'SELECT id, email, status, invite_expires_at FROM users WHERE invite_token_hash = $1',
+      [tokenHash],
+    );
+    const user = userRes.rows[0];
+    if (
+      !user ||
+      user.status !== 'invited' ||
+      !user.invite_expires_at ||
+      new Date(user.invite_expires_at).getTime() < Date.now()
+    ) {
+      throw new DomainError(HttpStatus.BAD_REQUEST, 'INVALID_INVITE', 'Invitation token is invalid or expired.');
+    }
+
+    const passwordHash = await hashPassword(input.password);
+    await this.database.query(
+      `UPDATE users
+       SET password_hash = $1, status = 'active', phone = COALESCE($2, phone),
+           invite_token_hash = NULL, invite_expires_at = NULL, updated_at = NOW()
+       WHERE id = $3`,
+      [passwordHash, input.phone ?? null, user.id],
+    );
+    await this.database.query(
+      `INSERT INTO user_profiles (user_id, first_name, last_name) VALUES ($1, $2, $3)
+       ON CONFLICT (user_id) DO UPDATE SET first_name = EXCLUDED.first_name, last_name = EXCLUDED.last_name, updated_at = NOW()`,
+      [user.id, input.firstName, input.lastName],
+    );
+
+    const invitedTenants = await this.database.withAuthLookup(user.id, (tx) =>
+      tx.query<{ tenant_id: string }>(
+        "SELECT tenant_id FROM tenant_memberships WHERE user_id = $1 AND status = 'invited'",
+        [user.id],
+      ),
+    );
+    for (const row of invitedTenants.rows) {
+      await this.database.withTenant(row.tenant_id, (tx) =>
+        tx.query(
+          "UPDATE tenant_memberships SET status = 'active', updated_at = NOW() WHERE tenant_id = $1 AND user_id = $2 AND status = 'invited'",
+          [row.tenant_id, user.id],
+        ),
+      );
+    }
+
+    const preferredTenantId = invitedTenants.rows[0]?.tenant_id ?? null;
+    const principal = await this.principalService.resolvePrincipal(user.id, preferredTenantId);
+    const tokens = await this.issueSession(user.id, user.email, principal.activeTenantId, req);
+    await this.recordAuthAudit(user.id, principal.activeTenantId, 'auth.invite_accepted');
     return { tokens, principal };
   }
 
@@ -137,8 +239,9 @@ export class AuthController {
       status: string;
       mfa_enabled: boolean;
       mfa_secret_encrypted: string | null;
+      mfa_last_totp_step: string | null;
     }>(
-      `SELECT id, email, password_hash, status, mfa_enabled, mfa_secret_encrypted
+      `SELECT id, email, password_hash, status, mfa_enabled, mfa_secret_encrypted, mfa_last_totp_step
        FROM users WHERE email = $1`,
       [email],
     );
@@ -150,6 +253,7 @@ export class AuthController {
 
     const valid = await verifyPassword(input.password, user.password_hash);
     if (!valid) {
+      await this.recordAuthAudit(null, null, 'auth.login_failed', { email });
       throw new DomainError(HttpStatus.UNAUTHORIZED, 'INVALID_CREDENTIALS', 'Invalid email or password.');
     }
 
@@ -158,9 +262,12 @@ export class AuthController {
         throw new DomainError(HttpStatus.UNAUTHORIZED, 'MFA_REQUIRED', 'Six-digit authenticator code required.');
       }
       const secret = decryptSecretField(user.mfa_secret_encrypted, getEnv().DATA_ENCRYPTION_KEY);
-      if (!verifyTotpCode(secret, input.totpCode)) {
-        throw new DomainError(HttpStatus.UNAUTHORIZED, 'MFA_INVALID', 'Invalid authenticator code.');
+      const step = verifyTotpCodeStep(secret, input.totpCode);
+      const lastStep = user.mfa_last_totp_step !== null ? Number(user.mfa_last_totp_step) : null;
+      if (step === null || (lastStep !== null && step <= lastStep)) {
+        throw new DomainError(HttpStatus.UNAUTHORIZED, 'MFA_INVALID', 'Invalid or already-used authenticator code.');
       }
+      await this.database.query('UPDATE users SET mfa_last_totp_step = $1 WHERE id = $2', [step, user.id]);
     }
 
     let preferredTenantId: string | null = null;
@@ -175,6 +282,7 @@ export class AuthController {
     const principal = await this.principalService.resolvePrincipal(user.id, preferredTenantId);
     await this.database.query('UPDATE users SET last_login_at = NOW() WHERE id = $1', [user.id]);
     const tokens = await this.issueSession(user.id, user.email, principal.activeTenantId, req);
+    await this.recordAuthAudit(user.id, principal.activeTenantId, 'auth.login');
     return { tokens, principal };
   }
 
@@ -200,10 +308,17 @@ export class AuthController {
       throw new DomainError(HttpStatus.UNAUTHORIZED, 'INVALID_REFRESH_TOKEN', 'Refresh token is expired or revoked.');
     }
 
-    // Rotate refresh token
-    await this.database.query('UPDATE auth_sessions SET revoked_at = NOW() WHERE id = $1', [session.id]);
+    // Rotate refresh token atomically: only one concurrent refresh can claim the session.
+    const revoked = await this.database.query<{ id: string }>(
+      'UPDATE auth_sessions SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL RETURNING id',
+      [session.id],
+    );
+    if (revoked.rows.length === 0) {
+      throw new DomainError(HttpStatus.UNAUTHORIZED, 'INVALID_REFRESH_TOKEN', 'Refresh token has already been used.');
+    }
     const principal = await this.principalService.resolvePrincipal(session.user_id, session.active_tenant_id);
     const tokens = await this.issueSession(principal.userId, principal.email, principal.activeTenantId, req);
+    await this.recordAuthAudit(principal.userId, principal.activeTenantId, 'auth.session_refreshed');
     return { tokens, principal };
   }
 
@@ -216,6 +331,7 @@ export class AuthController {
         [sha256Hex(body.refreshToken), principal.userId],
       );
     }
+    await this.recordAuthAudit(principal.userId, principal.activeTenantId, 'auth.logout');
     return { status: 'logged_out' };
   }
 
@@ -235,21 +351,51 @@ export class AuthController {
     const { tenantId } = switchTenantSchema.parse(body);
     const nextPrincipal = await this.principalService.resolvePrincipal(principal.userId, tenantId);
     const tokens = await this.issueSession(nextPrincipal.userId, nextPrincipal.email, nextPrincipal.activeTenantId, req);
+    await this.recordAuthAudit(principal.userId, nextPrincipal.activeTenantId, 'auth.tenant_switched', { tenantId });
     return { tokens, principal: nextPrincipal };
   }
 
   @ApiBearerAuth()
   @Post('mfa/enroll')
-  async enrollMfa(@CurrentPrincipal() principal: AuthenticatedPrincipal) {
+  async enrollMfa(@Body() body: unknown, @CurrentPrincipal() principal: AuthenticatedPrincipal) {
+    const input = mfaEnrollSchema.parse(body);
+    const env = getEnv();
+    const userRes = await this.database.query<{
+      password_hash: string | null;
+      mfa_enabled: boolean;
+      mfa_secret_encrypted: string | null;
+      mfa_last_totp_step: string | null;
+    }>(
+      'SELECT password_hash, mfa_enabled, mfa_secret_encrypted, mfa_last_totp_step FROM users WHERE id = $1',
+      [principal.userId],
+    );
+    const user = userRes.rows[0];
+    if (!user?.password_hash || !(await verifyPassword(input.password, user.password_hash))) {
+      throw new DomainError(HttpStatus.UNAUTHORIZED, 'INVALID_CREDENTIALS', 'Current password is required to change MFA.');
+    }
+    if (user.mfa_enabled && user.mfa_secret_encrypted) {
+      if (!input.totpCode) {
+        throw new DomainError(HttpStatus.UNAUTHORIZED, 'MFA_REQUIRED', 'Current authenticator code required.');
+      }
+      const currentSecret = decryptSecretField(user.mfa_secret_encrypted, env.DATA_ENCRYPTION_KEY);
+      const step = verifyTotpCodeStep(currentSecret, input.totpCode);
+      const lastStep = user.mfa_last_totp_step !== null ? Number(user.mfa_last_totp_step) : null;
+      if (step === null || (lastStep !== null && step <= lastStep)) {
+        throw new DomainError(HttpStatus.UNAUTHORIZED, 'MFA_INVALID', 'Invalid or already-used authenticator code.');
+      }
+      await this.database.query('UPDATE users SET mfa_last_totp_step = $1 WHERE id = $2', [step, principal.userId]);
+    }
+
     const secret = generateTotpSecret();
-    const encrypted = encryptSecretField(secret, getEnv().DATA_ENCRYPTION_KEY);
+    const encrypted = encryptSecretField(secret, env.DATA_ENCRYPTION_KEY);
     await this.database.query(
-      'UPDATE users SET mfa_secret_encrypted = $1, mfa_enabled = FALSE WHERE id = $2',
+      'UPDATE users SET mfa_secret_encrypted = $1, mfa_enabled = FALSE, mfa_last_totp_step = NULL WHERE id = $2',
       [encrypted, principal.userId],
     );
+    await this.recordAuthAudit(principal.userId, principal.activeTenantId, 'auth.mfa_enrollment_started');
     return {
       secret,
-      otpauthUri: buildTotpUri(secret, principal.email, getEnv().MFA_ISSUER),
+      otpauthUri: buildTotpUri(secret, principal.email, env.MFA_ISSUER),
     };
   }
 
@@ -259,8 +405,11 @@ export class AuthController {
     if (!body?.code || !/^\d{6}$/.test(body.code)) {
       throw new DomainError(HttpStatus.BAD_REQUEST, 'INVALID_CODE', 'Six-digit TOTP code required.');
     }
-    const res = await this.database.query<{ mfa_secret_encrypted: string | null }>(
-      'SELECT mfa_secret_encrypted FROM users WHERE id = $1',
+    const res = await this.database.query<{
+      mfa_secret_encrypted: string | null;
+      mfa_last_totp_step: string | null;
+    }>(
+      'SELECT mfa_secret_encrypted, mfa_last_totp_step FROM users WHERE id = $1',
       [principal.userId],
     );
     const encrypted = res.rows[0]?.mfa_secret_encrypted;
@@ -268,10 +417,16 @@ export class AuthController {
       throw new DomainError(HttpStatus.BAD_REQUEST, 'MFA_NOT_ENROLLED', 'Start MFA enrollment first.');
     }
     const secret = decryptSecretField(encrypted, getEnv().DATA_ENCRYPTION_KEY);
-    if (!verifyTotpCode(secret, body.code)) {
-      throw new DomainError(HttpStatus.UNAUTHORIZED, 'MFA_INVALID', 'Invalid authenticator code.');
+    const step = verifyTotpCodeStep(secret, body.code);
+    const lastStep = res.rows[0]?.mfa_last_totp_step != null ? Number(res.rows[0]!.mfa_last_totp_step) : null;
+    if (step === null || (lastStep !== null && step <= lastStep)) {
+      throw new DomainError(HttpStatus.UNAUTHORIZED, 'MFA_INVALID', 'Invalid or already-used authenticator code.');
     }
-    await this.database.query('UPDATE users SET mfa_enabled = TRUE WHERE id = $1', [principal.userId]);
+    await this.database.query(
+      'UPDATE users SET mfa_enabled = TRUE, mfa_last_totp_step = $1 WHERE id = $2',
+      [step, principal.userId],
+    );
+    await this.recordAuthAudit(principal.userId, principal.activeTenantId, 'auth.mfa_enabled');
     return { mfaEnabled: true };
   }
 }

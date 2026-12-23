@@ -36,20 +36,52 @@ export interface ApiClientOptions {
   baseUrl: string;
   getAccessToken?: () => string | null;
   getTenantId?: () => string | null;
+  getRefreshToken?: () => string | null;
+  onTokensRefreshed?: (tokens: AuthTokens) => void | Promise<void>;
 }
 
 export class ChurchConnectApiClient {
   private readonly baseUrl: string;
   private readonly getAccessToken?: () => string | null;
   private readonly getTenantId?: () => string | null;
+  private readonly getRefreshToken?: () => string | null;
+  private readonly onTokensRefreshed?: (tokens: AuthTokens) => void | Promise<void>;
+  private refreshInFlight: Promise<AuthTokens | null> | null = null;
 
   constructor(options: ApiClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/$/, '');
     this.getAccessToken = options.getAccessToken;
     this.getTenantId = options.getTenantId;
+    this.getRefreshToken = options.getRefreshToken;
+    this.onTokensRefreshed = options.onTokensRefreshed;
   }
 
-  private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  private async tryRefreshTokens(): Promise<AuthTokens | null> {
+    const refreshToken = this.getRefreshToken?.();
+    if (!refreshToken) {
+      return null;
+    }
+    if (!this.refreshInFlight) {
+      this.refreshInFlight = (async () => {
+        const res = await fetch(`${this.baseUrl}/auth/refresh`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ refreshToken }),
+        });
+        if (!res.ok) {
+          return null;
+        }
+        const data = (await res.json()) as { tokens: AuthTokens };
+        await this.onTokensRefreshed?.(data.tokens);
+        return data.tokens;
+      })().finally(() => {
+        this.refreshInFlight = null;
+      });
+    }
+    return this.refreshInFlight;
+  }
+
+  private async request<T>(path: string, init: RequestInit = {}, allowRefreshRetry = true): Promise<T> {
     const headers = new Headers(init.headers);
     if (!headers.has('Content-Type') && init.body) {
       headers.set('Content-Type', 'application/json');
@@ -67,6 +99,13 @@ export class ChurchConnectApiClient {
       ...init,
       headers,
     });
+
+    if (res.status === 401 && allowRefreshRetry && !path.startsWith('/auth/login') && !path.startsWith('/auth/refresh') && !path.startsWith('/auth/register')) {
+      const refreshed = await this.tryRefreshTokens();
+      if (refreshed) {
+        return this.request<T>(path, init, false);
+      }
+    }
 
     if (!res.ok) {
       let envelope: Partial<ApiErrorEnvelope> = {};
@@ -131,6 +170,60 @@ export class ChurchConnectApiClient {
 
   me(): Promise<AuthenticatedPrincipal> {
     return this.request('/auth/me');
+  }
+
+  refresh(refreshToken: string): Promise<{ tokens: AuthTokens; principal: AuthenticatedPrincipal }> {
+    return this.request('/auth/refresh', {
+      method: 'POST',
+      body: JSON.stringify({ refreshToken }),
+    });
+  }
+
+  logout(refreshToken?: string): Promise<{ status: string }> {
+    return this.request('/auth/logout', {
+      method: 'POST',
+      body: JSON.stringify({ refreshToken }),
+    });
+  }
+
+  acceptInvite(payload: {
+    token: string;
+    password: string;
+    firstName: string;
+    lastName: string;
+    phone?: string;
+  }): Promise<{ tokens: AuthTokens; principal: AuthenticatedPrincipal }> {
+    return this.request('/auth/accept-invite', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  mfaEnroll(payload: { password: string; totpCode?: string }): Promise<{ secret: string; otpauthUri: string }> {
+    return this.request('/auth/mfa/enroll', { method: 'POST', body: JSON.stringify(payload) });
+  }
+
+  mfaVerify(code: string): Promise<{ mfaEnabled: boolean }> {
+    return this.request('/auth/mfa/verify', { method: 'POST', body: JSON.stringify({ code }) });
+  }
+
+  listTenantRoles(): Promise<Array<Record<string, unknown>>> {
+    return this.request('/tenant/roles');
+  }
+
+  listMemberships(): Promise<Array<Record<string, unknown>>> {
+    return this.request('/tenant/memberships');
+  }
+
+  addMembership(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request('/tenant/memberships', { method: 'POST', body: JSON.stringify(payload) });
+  }
+
+  updateMembership(id: string, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request(`/tenant/memberships/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
   }
 
   switchTenant(tenantId: string): Promise<{ tokens: AuthTokens; principal: AuthenticatedPrincipal }> {

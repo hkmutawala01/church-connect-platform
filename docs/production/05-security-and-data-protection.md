@@ -29,7 +29,7 @@
 
 ## 3. Cryptographic & Session Controls
 
-- Passwords: `node:crypto` `scrypt` (RFC 7914) with 16-byte cryptographically random salt, high memory/cost parameters, and `timingSafeEqual` verification.
+- Passwords: `node:crypto` `scrypt` (RFC 7914) with 16-byte cryptographically random salt and `timingSafeEqual` verification.
 - Access tokens: Signed JWT (short-lived, default 15 min) paired with opaque rotated refresh sessions stored hashed (`SHA-256`) in `auth_sessions` enabling instant revocation.
 - OIDC Mode: Verifiable JWKS integration with Keycloak for SSO and centralized MFA policy enforcement.
 - MFA: RFC 6238 TOTP (6-digit, 30-second window, HMAC-SHA1) with secret encryption at rest.

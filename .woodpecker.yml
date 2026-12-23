@@ -8,13 +8,14 @@ steps:
     commands:
       - corepack enable
       - corepack prepare pnpm@12.18.0 --activate
-      - pnpm install --no-frozen-lockfile
+      - pnpm install --frozen-lockfile
 
-  - name: build
+  - name: typecheck-and-build
     image: node:22-alpine
     commands:
       - corepack enable
       - corepack prepare pnpm@12.18.0 --activate
+      - pnpm typecheck
       - pnpm build
 
   - name: test-and-rls

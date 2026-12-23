@@ -19,6 +19,7 @@ import {
 } from '@church-connect/validation';
 import { AuditService } from '../common/audit.service';
 import { CurrentPrincipal, RequirePermissions } from '../common/auth.guard';
+import { assertRecordBranch, branchScopeId, enforceBranchWrite } from '../common/branch-scope';
 import { DatabaseService } from '../common/database.service';
 import { RequireFeature } from '../common/entitlement.guard';
 import { getEnv } from '../common/env';
@@ -195,6 +196,23 @@ export class DigitalMinistryController {
   ) {
     const tenantId = requireTenantId(principal);
     return this.database.withTenant(tenantId, async (tx) => {
+      const belongs = await tx.query<{ ok: boolean }>(
+        `SELECT EXISTS (
+           SELECT 1
+           FROM enrollments e
+           INNER JOIN course_modules cm ON cm.course_id = e.course_id
+           INNER JOIN lessons l ON l.module_id = cm.id
+           WHERE e.id = $1 AND l.id = $2
+         ) AS ok`,
+        [enrollmentId, lessonId],
+      );
+      if (!belongs.rows[0]?.ok) {
+        throw new DomainError(
+          HttpStatus.BAD_REQUEST,
+          'LESSON_NOT_IN_ENROLLED_COURSE',
+          'Lesson does not belong to the course for this enrollment.',
+        );
+      }
       const res = await tx.query(
         `INSERT INTO lesson_progress (tenant_id, enrollment_id, lesson_id)
          VALUES ($1, $2, $3)
@@ -213,14 +231,17 @@ export class DigitalMinistryController {
   @RequirePermissions('worship:manage')
   async listWorshipPlans(@CurrentPrincipal() principal: AuthenticatedPrincipal) {
     const tenantId = requireTenantId(principal);
+    const branchId = branchScopeId(principal);
     return this.database.withTenant(tenantId, async (tx) => {
       const res = await tx.query(
         `SELECT wp.*, COUNT(wpi.id)::int AS item_count
          FROM worship_plans wp
          LEFT JOIN worship_plan_items wpi ON wpi.plan_id = wp.id
+         WHERE ($1::uuid IS NULL OR wp.branch_id = $1::uuid OR wp.branch_id IS NULL)
          GROUP BY wp.id
          ORDER BY wp.service_date DESC
          LIMIT 50`,
+        [branchId],
       );
       return res.rows;
     });
@@ -231,13 +252,14 @@ export class DigitalMinistryController {
   async createWorshipPlan(@Body() body: unknown, @CurrentPrincipal() principal: AuthenticatedPrincipal) {
     const tenantId = requireTenantId(principal);
     const input = createWorshipPlanSchema.parse(body);
+    const branchId = enforceBranchWrite(principal, input.branchId ?? null);
     return this.database.withTenant(tenantId, async (tx) => {
       const res = await tx.query(
         `INSERT INTO worship_plans (tenant_id, branch_id, title, service_date, leader_member_id, notes, status)
          VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
         [
           tenantId,
-          input.branchId ?? null,
+          branchId,
           input.title,
           input.serviceDate,
           input.leaderMemberId ?? null,
@@ -259,6 +281,14 @@ export class DigitalMinistryController {
     const tenantId = requireTenantId(principal);
     const input = createWorshipPlanItemSchema.parse(body);
     return this.database.withTenant(tenantId, async (tx) => {
+      const planRes = await tx.query<{ branch_id: string | null }>(
+        'SELECT branch_id FROM worship_plans WHERE id = $1',
+        [planId],
+      );
+      if (!planRes.rows[0]) {
+        throw new DomainError(HttpStatus.NOT_FOUND, 'WORSHIP_PLAN_NOT_FOUND', 'Worship plan not found.');
+      }
+      if (planRes.rows[0].branch_id) assertRecordBranch(principal, planRes.rows[0].branch_id);
       const res = await tx.query(
         `INSERT INTO worship_plan_items (tenant_id, plan_id, position, item_type, title, duration_minutes, musical_key, assigned_member_id)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
@@ -495,10 +525,10 @@ export class DigitalMinistryController {
     }
     return {
       status: 'pending_configuration',
-      aiGenerated: true,
+      aiGenerated: false,
       requestedBy: principal.userId,
       task: input.task,
-      message: 'Live model invocation activates when self-hosted AI credentials and endpoint verification are finalized.',
+      message: 'Live model invocation is not yet wired to an external provider in this build.',
     };
   }
 }

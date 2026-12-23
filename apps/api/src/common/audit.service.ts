@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import type { SqlExecutor } from '@church-connect/database';
+import { getRequestId } from './request-context';
 
 @Injectable()
 export class AuditService {
@@ -26,7 +27,7 @@ export class AuditService {
         entry.action,
         entry.resourceType,
         entry.resourceId ?? null,
-        entry.requestId ?? null,
+        entry.requestId ?? getRequestId(),
         JSON.stringify(entry.metadata ?? {}),
       ],
     );

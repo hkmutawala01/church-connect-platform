@@ -37,6 +37,15 @@ export class GlobalExceptionFilter implements ExceptionFilter {
       code = 'VALIDATION_ERROR';
       message = 'Request validation failed.';
       details = exception.issues.map((i) => ({ path: i.path.join('.'), message: i.message }));
+    } else if (
+      exception &&
+      typeof exception === 'object' &&
+      ((exception as { type?: string }).type === 'entity.parse.failed' ||
+        ((exception as { status?: number }).status === 400 && exception instanceof SyntaxError))
+    ) {
+      statusCode = HttpStatus.BAD_REQUEST;
+      code = 'INVALID_JSON';
+      message = 'Request body must be valid JSON.';
     } else if (exception instanceof DomainError) {
       statusCode = exception.getStatus();
       code = exception.code;
@@ -56,6 +65,13 @@ export class GlobalExceptionFilter implements ExceptionFilter {
       } else {
         message = String(body);
         code = `HTTP_${statusCode}`;
+      }
+      if (
+        statusCode === HttpStatus.BAD_REQUEST &&
+        (typeof message === 'string' && /json|unexpected token|unexpected end/i.test(message))
+      ) {
+        code = 'INVALID_JSON';
+        message = 'Request body must be valid JSON.';
       }
     } else if (exception && typeof exception === 'object' && 'code' in exception) {
       const pgErr = exception as { code?: string; message?: string };

@@ -21,14 +21,27 @@ import {
   createVolunteerShiftSchema,
   importMembersSchema,
   paginationSchema,
+  createMembershipSchema,
+  updateMembershipSchema,
   updateBrandingSchema,
   updateDsrStatusSchema,
 } from '@church-connect/validation';
+import { generateOpaqueToken, sha256Hex } from '@church-connect/auth';
 import { AuditService } from '../common/audit.service';
 import { CurrentPrincipal, RequirePermissions } from '../common/auth.guard';
+import { assertRecordBranch, branchScopeId, enforceBranchWrite } from '../common/branch-scope';
 import { DatabaseService } from '../common/database.service';
 import { RequireFeature } from '../common/entitlement.guard';
 import { DomainError } from '../common/errors';
+import {
+  serializeBranch,
+  serializeEvent,
+  serializeGroup,
+  serializeMember,
+  serializeMinistry,
+  serializeService,
+  serializeVisitor,
+} from '../common/serializers';
 
 function requireTenantId(principal: AuthenticatedPrincipal): string {
   if (!principal.activeTenantId) {
@@ -106,9 +119,12 @@ export class OperationsController {
   @RequirePermissions('tenant:settings:read')
   async listBranches(@CurrentPrincipal() principal: AuthenticatedPrincipal) {
     const tenantId = requireTenantId(principal);
+    const branchId = branchScopeId(principal);
     return this.database.withTenant(tenantId, async (tx) => {
-      const res = await tx.query('SELECT * FROM branches ORDER BY is_headquarters DESC, name');
-      return res.rows;
+      const res = branchId
+        ? await tx.query('SELECT * FROM branches WHERE id = $1 ORDER BY is_headquarters DESC, name', [branchId])
+        : await tx.query('SELECT * FROM branches ORDER BY is_headquarters DESC, name');
+      return res.rows.map((r) => serializeBranch(r as Record<string, any>));
     });
   }
 
@@ -139,6 +155,7 @@ export class OperationsController {
   @RequirePermissions('dashboard:admin')
   async adminDashboard(@CurrentPrincipal() principal: AuthenticatedPrincipal) {
     const tenantId = requireTenantId(principal);
+    const branchId = branchScopeId(principal);
     const canSeeFinance = principal.permissions.includes('finance:summary:read');
     return this.database.withTenant(tenantId, async (tx) => {
       const counts = await tx.query<{
@@ -150,14 +167,22 @@ export class OperationsController {
         open_prayers: string;
       }>(
         `SELECT
-           (SELECT COUNT(*) FROM members WHERE membership_status <> 'archived') AS members,
-           (SELECT COUNT(*) FROM visitor_records WHERE followup_status IN ('new', 'assigned')) AS visitors,
-           (SELECT COUNT(*) FROM ministries WHERE status = 'active') AS ministries,
-           (SELECT COUNT(*) FROM small_groups WHERE status = 'active') AS groups,
-           (SELECT COUNT(*) FROM events WHERE status = 'published' AND starts_at >= NOW()) AS upcoming_events,
+           (SELECT COUNT(*) FROM members WHERE membership_status <> 'archived' AND ($1::uuid IS NULL OR branch_id = $1::uuid)) AS members,
+           (SELECT COUNT(*) FROM visitor_records WHERE followup_status IN ('new', 'assigned') AND ($1::uuid IS NULL OR branch_id = $1::uuid)) AS visitors,
+           (SELECT COUNT(*) FROM ministries WHERE status = 'active' AND ($1::uuid IS NULL OR branch_id = $1::uuid OR branch_id IS NULL)) AS ministries,
+           (SELECT COUNT(*) FROM small_groups WHERE status = 'active' AND ($1::uuid IS NULL OR branch_id = $1::uuid OR branch_id IS NULL)) AS groups,
+           (SELECT COUNT(*) FROM events WHERE status = 'published' AND starts_at >= NOW() AND ($1::uuid IS NULL OR branch_id = $1::uuid OR branch_id IS NULL)) AS upcoming_events,
            (SELECT COUNT(*) FROM prayer_requests WHERE status IN ('open', 'assigned', 'praying')) AS open_prayers`,
+        [branchId],
       );
-      const attendance = await tx.query<{ total: string }>('SELECT COUNT(*) AS total FROM attendance_records');
+      const attendance = await tx.query<{ total: string }>(
+        `SELECT COUNT(*) AS total
+         FROM attendance_records ar
+         INNER JOIN attendance_sessions s ON s.id = ar.session_id
+         INNER JOIN services sv ON sv.id = s.service_id
+         WHERE ($1::uuid IS NULL OR sv.branch_id = $1::uuid OR sv.branch_id IS NULL)`,
+        [branchId],
+      );
       let givingTotal: string | null = null;
       if (canSeeFinance) {
         const fin = await tx.query<{ total: string }>(
@@ -182,6 +207,7 @@ export class OperationsController {
   @RequirePermissions('dashboard:pastor')
   async pastorDashboard(@CurrentPrincipal() principal: AuthenticatedPrincipal) {
     const tenantId = requireTenantId(principal);
+    const branchId = branchScopeId(principal);
     const canSeeFinanceSummary = principal.permissions.includes('finance:summary:read');
     return this.database.withTenant(tenantId, async (tx) => {
       const counts = await tx.query<{
@@ -191,10 +217,11 @@ export class OperationsController {
         branches: string;
       }>(
         `SELECT
-           (SELECT COUNT(*) FROM members WHERE membership_status = 'active') AS members,
-           (SELECT COUNT(*) FROM visitor_records WHERE followup_status IN ('new', 'assigned')) AS followups,
+           (SELECT COUNT(*) FROM members WHERE membership_status = 'active' AND ($1::uuid IS NULL OR branch_id = $1::uuid)) AS members,
+           (SELECT COUNT(*) FROM visitor_records WHERE followup_status IN ('new', 'assigned') AND ($1::uuid IS NULL OR branch_id = $1::uuid)) AS followups,
            (SELECT COUNT(*) FROM prayer_requests WHERE status IN ('open', 'assigned', 'praying')) AS prayers,
-           (SELECT COUNT(*) FROM branches WHERE status = 'active') AS branches`,
+           (SELECT COUNT(*) FROM branches WHERE status = 'active' AND ($1::uuid IS NULL OR id = $1::uuid)) AS branches`,
+        [branchId],
       );
       let aggregatedGiving: string | null = null;
       if (canSeeFinanceSummary) {
@@ -218,14 +245,26 @@ export class OperationsController {
   @RequirePermissions('members:read')
   async listMembers(@Query() query: Record<string, unknown>, @CurrentPrincipal() principal: AuthenticatedPrincipal) {
     const tenantId = requireTenantId(principal);
+    const branchId = branchScopeId(principal);
     const { limit, offset } = paginationSchema.parse(query);
     return this.database.withTenant(tenantId, async (tx) => {
       const items = await tx.query(
-        'SELECT id, tenant_id, branch_id, membership_number, first_name, last_name, email, phone, membership_status, joined_at, created_at FROM members ORDER BY created_at DESC LIMIT $1 OFFSET $2',
-        [limit, offset],
+        `SELECT id, tenant_id, branch_id, membership_number, first_name, last_name, email, phone, membership_status, joined_at, created_at
+         FROM members
+         WHERE ($1::uuid IS NULL OR branch_id = $1::uuid)
+         ORDER BY created_at DESC LIMIT $2 OFFSET $3`,
+        [branchId, limit, offset],
       );
-      const count = await tx.query<{ total: string }>('SELECT COUNT(*) AS total FROM members');
-      return { items: items.rows, total: Number(count.rows[0]?.total ?? 0), limit, offset };
+      const count = await tx.query<{ total: string }>(
+        'SELECT COUNT(*) AS total FROM members WHERE ($1::uuid IS NULL OR branch_id = $1::uuid)',
+        [branchId],
+      );
+      return {
+        items: items.rows.map((r) => serializeMember(r as Record<string, any>)),
+        total: Number(count.rows[0]?.total ?? 0),
+        limit,
+        offset,
+      };
     });
   }
 
@@ -234,6 +273,7 @@ export class OperationsController {
   async createMember(@Body() body: unknown, @CurrentPrincipal() principal: AuthenticatedPrincipal) {
     const tenantId = requireTenantId(principal);
     const input = createMemberSchema.parse(body);
+    const branchId = enforceBranchWrite(principal, input.branchId ?? null);
     const membershipNumber = `MEM-${Date.now().toString(36).toUpperCase()}-${randomBytes(2).toString('hex').toUpperCase()}`;
     return this.database.withTenant(tenantId, async (tx) => {
       const res = await tx.query<{ id: string }>(
@@ -241,7 +281,7 @@ export class OperationsController {
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
         [
           tenantId,
-          input.branchId ?? null,
+          branchId,
           membershipNumber,
           input.firstName,
           input.lastName,
@@ -259,7 +299,7 @@ export class OperationsController {
         resourceType: 'member',
         resourceId: res.rows[0]!.id,
       });
-      return res.rows[0];
+      return serializeMember(res.rows[0] as Record<string, any>);
     });
   }
 
@@ -293,7 +333,7 @@ export class OperationsController {
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
           [
             tenantId,
-            row.branchId ?? null,
+            enforceBranchWrite(principal, row.branchId ?? null),
             membershipNumber,
             row.firstName,
             row.lastName,
@@ -324,14 +364,25 @@ export class OperationsController {
   @RequirePermissions('visitors:read')
   async listVisitors(@Query() query: Record<string, unknown>, @CurrentPrincipal() principal: AuthenticatedPrincipal) {
     const tenantId = requireTenantId(principal);
+    const branchId = branchScopeId(principal);
     const { limit, offset } = paginationSchema.parse(query);
     return this.database.withTenant(tenantId, async (tx) => {
       const items = await tx.query(
-        'SELECT * FROM visitor_records ORDER BY visited_at DESC LIMIT $1 OFFSET $2',
-        [limit, offset],
+        `SELECT * FROM visitor_records
+         WHERE ($1::uuid IS NULL OR branch_id = $1::uuid)
+         ORDER BY visited_at DESC LIMIT $2 OFFSET $3`,
+        [branchId, limit, offset],
       );
-      const count = await tx.query<{ total: string }>('SELECT COUNT(*) AS total FROM visitor_records');
-      return { items: items.rows, total: Number(count.rows[0]?.total ?? 0), limit, offset };
+      const count = await tx.query<{ total: string }>(
+        'SELECT COUNT(*) AS total FROM visitor_records WHERE ($1::uuid IS NULL OR branch_id = $1::uuid)',
+        [branchId],
+      );
+      return {
+        items: items.rows.map((r) => serializeVisitor(r as Record<string, any>)),
+        total: Number(count.rows[0]?.total ?? 0),
+        limit,
+        offset,
+      };
     });
   }
 
@@ -340,13 +391,14 @@ export class OperationsController {
   async createVisitor(@Body() body: unknown, @CurrentPrincipal() principal: AuthenticatedPrincipal) {
     const tenantId = requireTenantId(principal);
     const input = createVisitorSchema.parse(body);
+    const branchId = enforceBranchWrite(principal, input.branchId ?? null);
     return this.database.withTenant(tenantId, async (tx) => {
       const res = await tx.query<{ id: string }>(
         `INSERT INTO visitor_records (tenant_id, branch_id, first_name, last_name, email, phone, visitor_source, notes, consent_contact)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
         [
           tenantId,
-          input.branchId ?? null,
+          branchId,
           input.firstName,
           input.lastName,
           input.email ?? null,
@@ -364,7 +416,7 @@ export class OperationsController {
         resourceType: 'visitor',
         resourceId: res.rows[0]!.id,
       });
-      return res.rows[0];
+      return serializeVisitor(res.rows[0] as Record<string, any>);
     });
   }
 
@@ -378,6 +430,14 @@ export class OperationsController {
     const tenantId = requireTenantId(principal);
     const input = createFollowupSchema.parse(body);
     return this.database.withTenant(tenantId, async (tx) => {
+      const visitorRes = await tx.query<{ branch_id: string | null }>(
+        'SELECT branch_id FROM visitor_records WHERE id = $1',
+        [visitorId],
+      );
+      if (!visitorRes.rows[0]) {
+        throw new DomainError(HttpStatus.NOT_FOUND, 'VISITOR_NOT_FOUND', 'Visitor record not found.');
+      }
+      assertRecordBranch(principal, visitorRes.rows[0].branch_id);
       const act = await tx.query(
         `INSERT INTO followup_activities (tenant_id, visitor_id, actor_user_id, activity_type, notes)
          VALUES ($1, $2, $3, $4, $5) RETURNING *`,
@@ -397,9 +457,15 @@ export class OperationsController {
   @RequirePermissions('attendance:read')
   async listServices(@CurrentPrincipal() principal: AuthenticatedPrincipal) {
     const tenantId = requireTenantId(principal);
+    const branchId = branchScopeId(principal);
     return this.database.withTenant(tenantId, async (tx) => {
-      const res = await tx.query('SELECT * FROM services ORDER BY day_of_week, start_time');
-      return res.rows;
+      const res = await tx.query(
+        `SELECT * FROM services
+         WHERE ($1::uuid IS NULL OR branch_id = $1::uuid OR branch_id IS NULL)
+         ORDER BY day_of_week, start_time`,
+        [branchId],
+      );
+      return res.rows.map((r) => serializeService(r as Record<string, any>));
     });
   }
 
@@ -408,13 +474,14 @@ export class OperationsController {
   async createService(@Body() body: unknown, @CurrentPrincipal() principal: AuthenticatedPrincipal) {
     const tenantId = requireTenantId(principal);
     const input = createServiceSchema.parse(body);
+    const branchId = enforceBranchWrite(principal, input.branchId ?? null);
     return this.database.withTenant(tenantId, async (tx) => {
       const res = await tx.query(
         `INSERT INTO services (tenant_id, branch_id, name, service_type, day_of_week, start_time)
          VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
-        [tenantId, input.branchId ?? null, input.name, input.serviceType, input.dayOfWeek, input.startTime],
+        [tenantId, branchId, input.name, input.serviceType, input.dayOfWeek, input.startTime],
       );
-      return res.rows[0];
+      return serializeService(res.rows[0] as Record<string, any>);
     });
   }
 
@@ -422,6 +489,7 @@ export class OperationsController {
   @RequirePermissions('attendance:read')
   async listSessions(@CurrentPrincipal() principal: AuthenticatedPrincipal) {
     const tenantId = requireTenantId(principal);
+    const branchId = branchScopeId(principal);
     return this.database.withTenant(tenantId, async (tx) => {
       const res = await tx.query(
         `SELECT s.id, s.service_id, sv.name AS service_name, s.session_date, s.status, s.notes,
@@ -429,9 +497,11 @@ export class OperationsController {
          FROM attendance_sessions s
          INNER JOIN services sv ON sv.id = s.service_id
          LEFT JOIN attendance_records ar ON ar.session_id = s.id
+         WHERE ($1::uuid IS NULL OR sv.branch_id = $1::uuid OR sv.branch_id IS NULL)
          GROUP BY s.id, sv.name
          ORDER BY s.session_date DESC
          LIMIT 50`,
+        [branchId],
       );
       return res.rows;
     });
@@ -443,6 +513,15 @@ export class OperationsController {
     const tenantId = requireTenantId(principal);
     const input = createAttendanceSessionSchema.parse(body);
     return this.database.withTenant(tenantId, async (tx) => {
+      const svcRes = await tx.query<{ branch_id: string | null }>('SELECT branch_id FROM services WHERE id = $1', [
+        input.serviceId,
+      ]);
+      if (!svcRes.rows[0]) {
+        throw new DomainError(HttpStatus.NOT_FOUND, 'SERVICE_NOT_FOUND', 'Service not found.');
+      }
+      if (svcRes.rows[0].branch_id) {
+        assertRecordBranch(principal, svcRes.rows[0].branch_id);
+      }
       const res = await tx.query(
         `INSERT INTO attendance_sessions (tenant_id, service_id, session_date, notes)
          VALUES ($1, $2, $3, $4) RETURNING *`,
@@ -462,6 +541,20 @@ export class OperationsController {
     const tenantId = requireTenantId(principal);
     const input = checkinSchema.parse(body);
     return this.database.withTenant(tenantId, async (tx) => {
+      const scopeRes = await tx.query<{ service_branch_id: string | null; member_branch_id: string | null }>(
+        `SELECT sv.branch_id AS service_branch_id, m.branch_id AS member_branch_id
+         FROM attendance_sessions s
+         INNER JOIN services sv ON sv.id = s.service_id
+         CROSS JOIN members m
+         WHERE s.id = $1 AND m.id = $2`,
+        [sessionId, input.memberId],
+      );
+      const scope = scopeRes.rows[0];
+      if (!scope) {
+        throw new DomainError(HttpStatus.BAD_REQUEST, 'INVALID_ATTENDANCE_REFERENCE', 'Session or member does not exist within this tenant.');
+      }
+      if (scope.service_branch_id) assertRecordBranch(principal, scope.service_branch_id);
+      assertRecordBranch(principal, scope.member_branch_id);
       if (input.idempotencyKey) {
         const existing = await tx.query(
           'SELECT * FROM attendance_records WHERE idempotency_key = $1',
@@ -484,15 +577,18 @@ export class OperationsController {
   @RequirePermissions('attendance:read')
   async attendanceSummary(@CurrentPrincipal() principal: AuthenticatedPrincipal) {
     const tenantId = requireTenantId(principal);
+    const branchId = branchScopeId(principal);
     return this.database.withTenant(tenantId, async (tx) => {
       const res = await tx.query(
         `SELECT s.session_date::text AS date, sv.name AS service_name, COUNT(ar.id)::int AS count
          FROM attendance_sessions s
          INNER JOIN services sv ON sv.id = s.service_id
          LEFT JOIN attendance_records ar ON ar.session_id = s.id
+         WHERE ($1::uuid IS NULL OR sv.branch_id = $1::uuid OR sv.branch_id IS NULL)
          GROUP BY s.id, s.session_date, sv.name
          ORDER BY s.session_date ASC
          LIMIT 12`,
+        [branchId],
       );
       return res.rows;
     });
@@ -502,9 +598,15 @@ export class OperationsController {
   @RequirePermissions('ministries:read')
   async listMinistries(@CurrentPrincipal() principal: AuthenticatedPrincipal) {
     const tenantId = requireTenantId(principal);
+    const branchId = branchScopeId(principal);
     return this.database.withTenant(tenantId, async (tx) => {
-      const res = await tx.query('SELECT * FROM ministries ORDER BY name');
-      return res.rows;
+      const res = await tx.query(
+        `SELECT * FROM ministries
+         WHERE ($1::uuid IS NULL OR branch_id = $1::uuid OR branch_id IS NULL)
+         ORDER BY name`,
+        [branchId],
+      );
+      return res.rows.map((r) => serializeMinistry(r as Record<string, any>));
     });
   }
 
@@ -513,13 +615,14 @@ export class OperationsController {
   async createMinistry(@Body() body: unknown, @CurrentPrincipal() principal: AuthenticatedPrincipal) {
     const tenantId = requireTenantId(principal);
     const input = createMinistrySchema.parse(body);
+    const branchId = enforceBranchWrite(principal, input.branchId ?? null);
     return this.database.withTenant(tenantId, async (tx) => {
       const res = await tx.query(
         `INSERT INTO ministries (tenant_id, branch_id, name, category, description)
          VALUES ($1, $2, $3, $4, $5) RETURNING *`,
-        [tenantId, input.branchId ?? null, input.name, input.category, input.description ?? null],
+        [tenantId, branchId, input.name, input.category, input.description ?? null],
       );
-      return res.rows[0];
+      return serializeMinistry(res.rows[0] as Record<string, any>);
     });
   }
 
@@ -527,9 +630,15 @@ export class OperationsController {
   @RequirePermissions('groups:read')
   async listGroups(@CurrentPrincipal() principal: AuthenticatedPrincipal) {
     const tenantId = requireTenantId(principal);
+    const branchId = branchScopeId(principal);
     return this.database.withTenant(tenantId, async (tx) => {
-      const res = await tx.query('SELECT * FROM small_groups ORDER BY name');
-      return res.rows;
+      const res = await tx.query(
+        `SELECT * FROM small_groups
+         WHERE ($1::uuid IS NULL OR branch_id = $1::uuid OR branch_id IS NULL)
+         ORDER BY name`,
+        [branchId],
+      );
+      return res.rows.map((r) => serializeGroup(r as Record<string, any>));
     });
   }
 
@@ -538,13 +647,14 @@ export class OperationsController {
   async createGroup(@Body() body: unknown, @CurrentPrincipal() principal: AuthenticatedPrincipal) {
     const tenantId = requireTenantId(principal);
     const input = createGroupSchema.parse(body);
+    const branchId = enforceBranchWrite(principal, input.branchId ?? null);
     return this.database.withTenant(tenantId, async (tx) => {
       const res = await tx.query(
         `INSERT INTO small_groups (tenant_id, branch_id, name, location, meeting_day, meeting_time)
          VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
-        [tenantId, input.branchId ?? null, input.name, input.location ?? null, input.meetingDay ?? null, input.meetingTime ?? null],
+        [tenantId, branchId, input.name, input.location ?? null, input.meetingDay ?? null, input.meetingTime ?? null],
       );
-      return res.rows[0];
+      return serializeGroup(res.rows[0] as Record<string, any>);
     });
   }
 
@@ -552,9 +662,15 @@ export class OperationsController {
   @RequirePermissions('events:read')
   async listEvents(@CurrentPrincipal() principal: AuthenticatedPrincipal) {
     const tenantId = requireTenantId(principal);
+    const branchId = branchScopeId(principal);
     return this.database.withTenant(tenantId, async (tx) => {
-      const res = await tx.query('SELECT * FROM events ORDER BY starts_at DESC LIMIT 100');
-      return res.rows;
+      const res = await tx.query(
+        `SELECT * FROM events
+         WHERE ($1::uuid IS NULL OR branch_id = $1::uuid OR branch_id IS NULL)
+         ORDER BY starts_at DESC LIMIT 100`,
+        [branchId],
+      );
+      return res.rows.map((r) => serializeEvent(r as Record<string, any>));
     });
   }
 
@@ -563,13 +679,14 @@ export class OperationsController {
   async createEvent(@Body() body: unknown, @CurrentPrincipal() principal: AuthenticatedPrincipal) {
     const tenantId = requireTenantId(principal);
     const input = createEventSchema.parse(body);
+    const branchId = enforceBranchWrite(principal, input.branchId ?? null);
     return this.database.withTenant(tenantId, async (tx) => {
       const res = await tx.query(
         `INSERT INTO events (tenant_id, branch_id, title, description, location, starts_at, ends_at, capacity, is_public, status)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
         [
           tenantId,
-          input.branchId ?? null,
+          branchId,
           input.title,
           input.description ?? null,
           input.location ?? null,
@@ -580,7 +697,7 @@ export class OperationsController {
           input.status,
         ],
       );
-      return res.rows[0];
+      return serializeEvent(res.rows[0] as Record<string, any>);
     });
   }
 
@@ -589,6 +706,11 @@ export class OperationsController {
   async listEventRegistrations(@Param('id') eventId: string, @CurrentPrincipal() principal: AuthenticatedPrincipal) {
     const tenantId = requireTenantId(principal);
     return this.database.withTenant(tenantId, async (tx) => {
+      const evRes = await tx.query<{ branch_id: string | null }>('SELECT branch_id FROM events WHERE id = $1', [eventId]);
+      if (!evRes.rows[0]) {
+        throw new DomainError(HttpStatus.NOT_FOUND, 'EVENT_NOT_FOUND', 'Event not found.');
+      }
+      if (evRes.rows[0].branch_id) assertRecordBranch(principal, evRes.rows[0].branch_id);
       const res = await tx.query(
         `SELECT r.id, r.event_id, r.member_id, r.guest_name, r.guest_email, r.status, r.created_at,
                 t.ticket_code, c.checked_in_at
@@ -613,10 +735,23 @@ export class OperationsController {
     const tenantId = requireTenantId(principal);
     const input = createEventRegistrationSchema.parse(body);
     return this.database.withTenant(tenantId, async (tx) => {
-      const evRes = await tx.query<{ capacity: number | null }>('SELECT capacity FROM events WHERE id = $1', [eventId]);
+      const evRes = await tx.query<{ capacity: number | null; branch_id: string | null }>(
+        'SELECT capacity, branch_id FROM events WHERE id = $1 FOR UPDATE',
+        [eventId],
+      );
       const ev = evRes.rows[0];
       if (!ev) {
         throw new DomainError(HttpStatus.NOT_FOUND, 'EVENT_NOT_FOUND', 'Event not found.');
+      }
+      if (ev.branch_id) assertRecordBranch(principal, ev.branch_id);
+      if (input.memberId) {
+        const dup = await tx.query<{ id: string }>(
+          "SELECT id FROM event_registrations WHERE event_id = $1 AND member_id = $2 AND status <> 'cancelled' LIMIT 1",
+          [eventId, input.memberId],
+        );
+        if (dup.rows[0]) {
+          throw new DomainError(HttpStatus.CONFLICT, 'ALREADY_REGISTERED', 'This member is already registered for the event.');
+        }
       }
       let status: 'confirmed' | 'waitlisted' = 'confirmed';
       if (ev.capacity !== null) {
@@ -634,11 +769,14 @@ export class OperationsController {
         [tenantId, eventId, input.memberId ?? null, input.guestName ?? null, input.guestEmail ?? null, status],
       );
       const regId = regRes.rows[0]!.id;
-      const ticketCode = `TCK-${randomBytes(4).toString('hex').toUpperCase()}`;
-      await tx.query(
-        'INSERT INTO event_tickets (tenant_id, registration_id, ticket_code) VALUES ($1, $2, $3)',
-        [tenantId, regId, ticketCode],
-      );
+      let ticketCode: string | null = null;
+      if (status === 'confirmed') {
+        ticketCode = `TCK-${randomBytes(4).toString('hex').toUpperCase()}`;
+        await tx.query(
+          'INSERT INTO event_tickets (tenant_id, registration_id, ticket_code) VALUES ($1, $2, $3)',
+          [tenantId, regId, ticketCode],
+        );
+      }
       return { registrationId: regId, eventId, status, ticketCode };
     });
   }
@@ -648,10 +786,25 @@ export class OperationsController {
   async checkinEventTicket(@Param('code') ticketCode: string, @CurrentPrincipal() principal: AuthenticatedPrincipal) {
     const tenantId = requireTenantId(principal);
     return this.database.withTenant(tenantId, async (tx) => {
-      const res = await tx.query<{ id: string }>('SELECT id FROM event_tickets WHERE ticket_code = $1', [ticketCode]);
+      const res = await tx.query<{ id: string; registration_status: string; branch_id: string | null }>(
+        `SELECT t.id, r.status AS registration_status, e.branch_id
+         FROM event_tickets t
+         INNER JOIN event_registrations r ON r.id = t.registration_id
+         INNER JOIN events e ON e.id = r.event_id
+         WHERE t.ticket_code = $1`,
+        [ticketCode],
+      );
       const ticket = res.rows[0];
       if (!ticket) {
         throw new DomainError(HttpStatus.NOT_FOUND, 'TICKET_NOT_FOUND', 'Event ticket code not found.');
+      }
+      if (ticket.branch_id) assertRecordBranch(principal, ticket.branch_id);
+      if (ticket.registration_status !== 'confirmed') {
+        throw new DomainError(
+          HttpStatus.CONFLICT,
+          'REGISTRATION_NOT_CONFIRMED',
+          'Only confirmed event registrations may be checked in.',
+        );
       }
       const checkin = await tx.query(
         'INSERT INTO event_checkins (tenant_id, ticket_id) VALUES ($1, $2) RETURNING *',
@@ -687,6 +840,13 @@ export class OperationsController {
     const tenantId = requireTenantId(principal);
     const input = createVolunteerSchema.parse(body);
     return this.database.withTenant(tenantId, async (tx) => {
+      const memberRes = await tx.query<{ branch_id: string | null }>('SELECT branch_id FROM members WHERE id = $1', [
+        input.memberId,
+      ]);
+      if (!memberRes.rows[0]) {
+        throw new DomainError(HttpStatus.BAD_REQUEST, 'INVALID_MEMBER', 'Member does not exist within this tenant.');
+      }
+      assertRecordBranch(principal, memberRes.rows[0].branch_id);
       const vRes = await tx.query<{ id: string }>(
         'INSERT INTO volunteers (tenant_id, member_id) VALUES ($1, $2) RETURNING id',
         [tenantId, input.memberId],
@@ -767,6 +927,16 @@ export class OperationsController {
           'SHIFT_CONFLICT',
           `Volunteer is already assigned to overlapping shift "${conflict.rows[0].title}".`,
         );
+      }
+      if (branchScopeId(principal)) {
+        const volMember = await tx.query<{ branch_id: string | null }>(
+          `SELECT m.branch_id FROM volunteers v INNER JOIN members m ON m.id = v.member_id WHERE v.id = $1`,
+          [volunteerId],
+        );
+        if (!volMember.rows[0]) {
+          throw new DomainError(HttpStatus.BAD_REQUEST, 'INVALID_VOLUNTEER', 'Volunteer does not exist within this tenant.');
+        }
+        assertRecordBranch(principal, volMember.rows[0].branch_id);
       }
       const res = await tx.query(
         'INSERT INTO volunteer_assignments (tenant_id, shift_id, volunteer_id, status) VALUES ($1, $2, $3, $4) RETURNING *',
@@ -933,6 +1103,227 @@ export class OperationsController {
     return this.database.withTenant(tenantId, async (tx) => {
       const res = await tx.query('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 100');
       return res.rows;
+    });
+  }
+
+  // =========================================================================
+  // Staff membership & role administration
+  // =========================================================================
+  @Get('tenant/roles')
+  @RequirePermissions('tenant:roles:manage')
+  async listTenantRoles(@CurrentPrincipal() principal: AuthenticatedPrincipal) {
+    const tenantId = requireTenantId(principal);
+    return this.database.withTenant(tenantId, async (tx) => {
+      const res = await tx.query(
+        `SELECT id, slug, name, scope, description, is_system
+         FROM roles
+         WHERE tenant_id IS NULL OR tenant_id = $1
+         ORDER BY is_system DESC, name`,
+        [tenantId],
+      );
+      return res.rows;
+    });
+  }
+
+  @Get('tenant/memberships')
+  @RequirePermissions('tenant:roles:manage')
+  async listMemberships(@CurrentPrincipal() principal: AuthenticatedPrincipal) {
+    const tenantId = requireTenantId(principal);
+    const branchId = branchScopeId(principal);
+    return this.database.withTenant(tenantId, async (tx) => {
+      const res = await tx.query(
+        `SELECT tm.id, tm.tenant_id, tm.user_id, tm.branch_id, tm.status, tm.role_id,
+                r.slug AS role_slug, r.name AS role_name,
+                u.email, u.status AS user_status,
+                p.first_name, p.last_name
+         FROM tenant_memberships tm
+         INNER JOIN roles r ON r.id = tm.role_id
+         INNER JOIN users u ON u.id = tm.user_id
+         LEFT JOIN user_profiles p ON p.user_id = tm.user_id
+         WHERE ($1::uuid IS NULL OR tm.branch_id = $1::uuid OR tm.branch_id IS NULL)
+         ORDER BY tm.created_at DESC`,
+        [branchId],
+      );
+      return res.rows.map((r: Record<string, any>) => ({
+        id: r.id,
+        tenantId: r.tenant_id,
+        userId: r.user_id,
+        branchId: r.branch_id ?? null,
+        status: r.status,
+        roleId: r.role_id,
+        roleSlug: r.role_slug,
+        roleName: r.role_name,
+        email: r.email,
+        userStatus: r.user_status,
+        firstName: r.first_name ?? '',
+        lastName: r.last_name ?? '',
+      }));
+    });
+  }
+
+  @Post('tenant/memberships')
+  @RequirePermissions('tenant:roles:manage')
+  async addMembership(@Body() body: unknown, @CurrentPrincipal() principal: AuthenticatedPrincipal) {
+    const tenantId = requireTenantId(principal);
+    const input = createMembershipSchema.parse(body);
+    const branchId = input.branchId ? enforceBranchWrite(principal, input.branchId) : null;
+    return this.database.withTenant(tenantId, async (tx) => {
+      const roleRes = await tx.query<{ id: string; slug: string; name: string }>(
+        'SELECT id, slug, name FROM roles WHERE slug = $1 AND (tenant_id IS NULL OR tenant_id = $2)',
+        [input.roleSlug, tenantId],
+      );
+      const role = roleRes.rows[0];
+      if (!role) {
+        throw new DomainError(HttpStatus.BAD_REQUEST, 'INVALID_ROLE', `Role "${input.roleSlug}" not found.`);
+      }
+      if (branchId) {
+        const branchRes = await tx.query<{ id: string }>('SELECT id FROM branches WHERE id = $1', [branchId]);
+        if (!branchRes.rows[0]) {
+          throw new DomainError(HttpStatus.BAD_REQUEST, 'INVALID_BRANCH', 'Branch not found in this tenant.');
+        }
+      }
+      const email = input.email.toLowerCase();
+      const existingUser = await tx.query<{ id: string; status: string; password_hash: string | null }>(
+        'SELECT id, status, password_hash FROM users WHERE email = $1',
+        [email],
+      );
+      const existing = existingUser.rows[0];
+      if (existing && (existing.status === 'suspended' || existing.status === 'deactivated')) {
+        throw new DomainError(
+          HttpStatus.CONFLICT,
+          'USER_NOT_ACTIVE',
+          'Target account is suspended or deactivated and cannot receive a membership.',
+        );
+      }
+
+      let userId: string;
+      let inviteToken: string | null = null;
+      if (existing && existing.status === 'active' && existing.password_hash) {
+        userId = existing.id;
+        await tx.query(
+          `INSERT INTO tenant_memberships (tenant_id, user_id, role_id, branch_id, status)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (tenant_id, user_id)
+           DO UPDATE SET role_id = EXCLUDED.role_id, branch_id = EXCLUDED.branch_id, status = EXCLUDED.status, updated_at = NOW()`,
+          [tenantId, userId, role.id, branchId, 'active'],
+        );
+      } else {
+        inviteToken = generateOpaqueToken(32);
+        const tokenHash = sha256Hex(inviteToken);
+        const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+        if (existing) {
+          userId = existing.id;
+          await tx.query(
+            `UPDATE users
+             SET status = 'invited', password_hash = NULL, invite_token_hash = $1, invite_expires_at = $2, updated_at = NOW()
+             WHERE id = $3`,
+            [tokenHash, expiresAt, userId],
+          );
+        } else {
+          const userRes = await tx.query<{ id: string }>(
+            `INSERT INTO users (email, status, invite_token_hash, invite_expires_at)
+             VALUES ($1, 'invited', $2, $3) RETURNING id`,
+            [email, tokenHash, expiresAt],
+          );
+          userId = userRes.rows[0]!.id;
+        }
+        await tx.query(
+          `INSERT INTO user_profiles (user_id, first_name, last_name) VALUES ($1, 'Invited', 'User')
+           ON CONFLICT (user_id) DO NOTHING`,
+          [userId],
+        );
+        await tx.query(
+          `INSERT INTO tenant_memberships (tenant_id, user_id, role_id, branch_id, status)
+           VALUES ($1, $2, $3, $4, 'invited')
+           ON CONFLICT (tenant_id, user_id)
+           DO UPDATE SET role_id = EXCLUDED.role_id, branch_id = EXCLUDED.branch_id, status = 'invited', updated_at = NOW()`,
+          [tenantId, userId, role.id, branchId],
+        );
+      }
+      await this.audit.record(tx, {
+        tenantId,
+        actorUserId: principal.userId,
+        scope: 'tenant',
+        action: 'membership.upserted',
+        resourceType: 'tenant_membership',
+        resourceId: userId,
+        metadata: { roleSlug: role.slug, branchId, invited: Boolean(inviteToken) },
+      });
+      return {
+        userId,
+        email,
+        roleSlug: role.slug,
+        roleName: role.name,
+        branchId,
+        status: inviteToken ? 'invited' : 'active',
+        inviteToken: inviteToken ?? undefined,
+      };
+    });
+  }
+
+  @Patch('tenant/memberships/:id')
+  @RequirePermissions('tenant:roles:manage')
+  async updateMembership(
+    @Param('id') membershipId: string,
+    @Body() body: unknown,
+    @CurrentPrincipal() principal: AuthenticatedPrincipal,
+  ) {
+    const tenantId = requireTenantId(principal);
+    const input = updateMembershipSchema.parse(body);
+    return this.database.withTenant(tenantId, async (tx) => {
+      const existingRes = await tx.query<{
+        id: string;
+        user_id: string;
+        role_id: string;
+        branch_id: string | null;
+        status: string;
+      }>('SELECT id, user_id, role_id, branch_id, status FROM tenant_memberships WHERE id = $1', [membershipId]);
+      const existing = existingRes.rows[0];
+      if (!existing) {
+        throw new DomainError(HttpStatus.NOT_FOUND, 'MEMBERSHIP_NOT_FOUND', 'Membership not found.');
+      }
+      let roleId = existing.role_id;
+      if (input.roleSlug) {
+        const roleRes = await tx.query<{ id: string }>(
+          'SELECT id FROM roles WHERE slug = $1 AND (tenant_id IS NULL OR tenant_id = $2)',
+          [input.roleSlug, tenantId],
+        );
+        if (!roleRes.rows[0]) {
+          throw new DomainError(HttpStatus.BAD_REQUEST, 'INVALID_ROLE', `Role "${input.roleSlug}" not found.`);
+        }
+        roleId = roleRes.rows[0].id;
+      }
+      const branchId =
+        input.branchId !== undefined ? enforceBranchWrite(principal, input.branchId ?? null) : existing.branch_id;
+      const status = input.status ?? existing.status;
+      if (existing.user_id === principal.userId && status !== 'active') {
+        throw new DomainError(HttpStatus.BAD_REQUEST, 'SELF_LOCKOUT_FORBIDDEN', 'You cannot suspend your own membership.');
+      }
+      const res = await tx.query(
+        `UPDATE tenant_memberships
+         SET role_id = $1, branch_id = $2, status = $3, updated_at = NOW()
+         WHERE id = $4
+         RETURNING id, tenant_id, user_id, role_id, branch_id, status`,
+        [roleId, branchId, status, membershipId],
+      );
+      await this.audit.record(tx, {
+        tenantId,
+        actorUserId: principal.userId,
+        scope: 'tenant',
+        action: 'membership.updated',
+        resourceType: 'tenant_membership',
+        resourceId: membershipId,
+        metadata: { roleId, branchId, status },
+      });
+      const row = res.rows[0] as Record<string, any>;
+      return {
+        id: row.id,
+        tenantId: row.tenant_id,
+        userId: row.user_id,
+        roleId: row.role_id,
+        branchId: row.branch_id ?? null,
+        status: row.status,
+      };
     });
   }
 }

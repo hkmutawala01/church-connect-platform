@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
+import { requestContext } from './request-context';
 
 /**
- * Attaches a stable correlation identifier (`X-Request-Id`) to every HTTP request and response.
+ * Attaches a stable correlation identifier (`X-Request-Id`) to every HTTP request and response,
+ * and exposes it through AsyncLocalStorage so audit entries record it automatically.
  */
 export function requestIdMiddleware(req: Request, res: Response, next: NextFunction): void {
   const incoming = req.headers['x-request-id'];
@@ -12,7 +14,7 @@ export function requestIdMiddleware(req: Request, res: Response, next: NextFunct
       : `req_${randomUUID()}`;
   req.headers['x-request-id'] = requestId;
   res.setHeader('X-Request-Id', requestId);
-  next();
+  requestContext.run({ requestId }, () => next());
 }
 
 interface RateBucket {
@@ -35,15 +37,21 @@ export function createRateLimitMiddleware(options: {
   const authMaxRequests = options.authMaxRequests ?? 30;
   const buckets = new Map<string, RateBucket>();
 
+  let lastPruneAt = Date.now();
+  const pruneBuckets = (now: number) => {
+    for (const [k, v] of buckets) {
+      if (v.resetAt <= now) {
+        buckets.delete(k);
+      }
+    }
+    lastPruneAt = now;
+  };
+
   return (req: Request, res: Response, next: NextFunction): void => {
     const now = Date.now();
     // Periodically clear expired buckets to keep memory bounded
-    if (buckets.size > 5000) {
-      for (const [k, v] of buckets) {
-        if (v.resetAt <= now) {
-          buckets.delete(k);
-        }
-      }
+    if (buckets.size > 5000 || now - lastPruneAt >= windowMs) {
+      pruneBuckets(now);
     }
 
     const isAuthRoute = req.path.startsWith('/api/v1/auth/login') || req.path.startsWith('/api/v1/auth/register');

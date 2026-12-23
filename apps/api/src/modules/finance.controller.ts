@@ -20,6 +20,7 @@ import { DatabaseService } from '../common/database.service';
 import { RequireFeature } from '../common/entitlement.guard';
 import { getEnv } from '../common/env';
 import { DomainError } from '../common/errors';
+import { serializeAccount, serializeFund } from '../common/serializers';
 
 function requireTenantId(principal: AuthenticatedPrincipal): string {
   if (!principal.activeTenantId) {
@@ -55,11 +56,31 @@ export class FinanceController {
          FROM journal_lines jl
          INNER JOIN journal_entries je ON je.id = jl.journal_entry_id AND je.status = 'posted'`,
       );
+      const byCurrency = await tx.query<{
+        currency: string;
+        total_debit: string;
+        total_credit: string;
+      }>(
+        `SELECT je.currency,
+                COALESCE(SUM(jl.debit), 0)::text AS total_debit,
+                COALESCE(SUM(jl.credit), 0)::text AS total_credit
+         FROM journal_lines jl
+         INNER JOIN journal_entries je ON je.id = jl.journal_entry_id AND je.status = 'posted'
+         GROUP BY je.currency
+         ORDER BY je.currency`,
+      );
+      const currencies = byCurrency.rows.map((r) => ({
+        currency: r.currency.trim(),
+        totalDebit: r.total_debit,
+        totalCredit: r.total_credit,
+        balanced: r.total_debit === r.total_credit,
+      }));
       return {
-        funds: byFund.rows,
+        funds: byFund.rows.map((f) => ({ ...f, currency: String(f.currency).trim() })),
         postedDebitTotal: ledgerBalance.rows[0]?.total_debit ?? '0.00',
         postedCreditTotal: ledgerBalance.rows[0]?.total_credit ?? '0.00',
-        balanced: ledgerBalance.rows[0]?.total_debit === ledgerBalance.rows[0]?.total_credit,
+        balanced: currencies.every((c) => c.balanced),
+        currencies,
         mpesaStatus: getEnv().MPESA_MODE,
       };
     });
@@ -71,7 +92,7 @@ export class FinanceController {
     const tenantId = requireTenantId(principal);
     return this.database.withTenant(tenantId, async (tx) => {
       const res = await tx.query('SELECT * FROM funds ORDER BY name');
-      return res.rows;
+      return res.rows.map((r) => serializeFund(r as Record<string, any>));
     });
   }
 
@@ -87,7 +108,7 @@ export class FinanceController {
          VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
         [tenantId, input.name, input.code, input.restricted, input.currency, input.description ?? null],
       );
-      return res.rows[0];
+      return serializeFund(res.rows[0] as Record<string, any>);
     });
   }
 
@@ -98,7 +119,7 @@ export class FinanceController {
     const tenantId = requireTenantId(principal);
     return this.database.withTenant(tenantId, async (tx) => {
       const res = await tx.query('SELECT * FROM accounts ORDER BY account_code');
-      return res.rows;
+      return res.rows.map((r) => serializeAccount(r as Record<string, any>));
     });
   }
 
@@ -114,7 +135,7 @@ export class FinanceController {
          VALUES ($1, $2, $3, $4, $5) RETURNING *`,
         [tenantId, input.accountCode, input.name, input.accountType, input.currency],
       );
-      return res.rows[0];
+      return serializeAccount(res.rows[0] as Record<string, any>);
     });
   }
 
@@ -148,6 +169,30 @@ export class FinanceController {
     const totalCredit = input.lines.reduce((acc, l) => acc + parseMoneyToMinorUnits(l.credit), 0n);
 
     return this.database.withTenant(tenantId, async (tx) => {
+      const accountIds = Array.from(new Set(input.lines.map((l) => l.accountId)));
+      const accountRes = await tx.query<{ id: string; currency: string; is_active: boolean }>(
+        'SELECT id, currency, is_active FROM accounts WHERE id = ANY($1::uuid[])',
+        [accountIds],
+      );
+      if (accountRes.rows.length !== accountIds.length) {
+        throw new DomainError(
+          HttpStatus.BAD_REQUEST,
+          'INVALID_ACCOUNT',
+          'One or more journal line accounts do not exist within this tenant.',
+        );
+      }
+      for (const acc of accountRes.rows) {
+        if (!acc.is_active) {
+          throw new DomainError(HttpStatus.UNPROCESSABLE_ENTITY, 'ACCOUNT_INACTIVE', 'Journal accounts must be active.');
+        }
+        if (acc.currency.trim() !== input.currency) {
+          throw new DomainError(
+            HttpStatus.UNPROCESSABLE_ENTITY,
+            'CURRENCY_MISMATCH',
+            'All journal line accounts must use the same currency as the journal entry.',
+          );
+        }
+      }
       const jeRes = await tx.query<{ id: string }>(
         `INSERT INTO journal_entries (tenant_id, reference, description, currency, entry_date, status, created_by_user_id)
          VALUES ($1, $2, $3, $4, $5, 'draft', $6) RETURNING id`,
@@ -336,14 +381,17 @@ export class FinanceController {
         );
       }
 
+      const updated = await tx.query(
+        "UPDATE expense_requests SET status = $1 WHERE id = $2 AND status = 'pending' RETURNING *",
+        [input.decision, id],
+      );
+      if (!updated.rows[0]) {
+        throw new DomainError(HttpStatus.CONFLICT, 'EXPENSE_ALREADY_DECIDED', 'Expense request is no longer pending.');
+      }
       await tx.query(
         'INSERT INTO expense_approvals (tenant_id, expense_id, approver_user_id, decision, comment) VALUES ($1, $2, $3, $4, $5)',
         [tenantId, id, principal.userId, input.decision, input.comment ?? null],
       );
-      const updated = await tx.query('UPDATE expense_requests SET status = $1 WHERE id = $2 RETURNING *', [
-        input.decision,
-        id,
-      ]);
       await this.audit.record(tx, {
         tenantId,
         actorUserId: principal.userId,
@@ -386,6 +434,21 @@ export class FinanceController {
     const tenantId = requireTenantId(principal);
     const input = createDonationSchema.parse(body);
     return this.database.withTenant(tenantId, async (tx) => {
+      const fundRes = await tx.query<{ currency: string; is_active: boolean }>(
+        'SELECT currency, is_active FROM funds WHERE id = $1',
+        [input.fundId],
+      );
+      const fund = fundRes.rows[0];
+      if (!fund || !fund.is_active) {
+        throw new DomainError(HttpStatus.BAD_REQUEST, 'INVALID_FUND', 'Donation fund does not exist or is inactive.');
+      }
+      if (fund.currency.trim() !== input.currency) {
+        throw new DomainError(
+          HttpStatus.UNPROCESSABLE_ENTITY,
+          'CURRENCY_MISMATCH',
+          'Donation currency must match the selected fund currency.',
+        );
+      }
       const res = await tx.query<{ id: string }>(
         `INSERT INTO donations (tenant_id, fund_id, member_id, amount, currency, channel, reference, status)
          VALUES ($1, $2, $3, $4, $5, $6, $7, 'confirmed') RETURNING *`,
@@ -444,12 +507,14 @@ export class FinanceController {
     }
 
     const payloadHash = sha256Hex(JSON.stringify(payload));
-    const inserted = await this.database.query<{ id: string }>(
-      `INSERT INTO payment_callbacks (provider, external_reference, payload_hash, verified, processing_status)
-       VALUES ('mpesa_daraja', $1, $2, TRUE, 'processed')
-       ON CONFLICT (provider, external_reference) DO NOTHING
-       RETURNING id`,
-      [externalRef, payloadHash],
+    const inserted = await this.database.withProvider((tx) =>
+      tx.query<{ id: string }>(
+        `INSERT INTO payment_callbacks (provider, external_reference, payload_hash, verified, processing_status)
+         VALUES ('mpesa_daraja', $1, $2, TRUE, 'processed')
+         ON CONFLICT (provider, external_reference) DO NOTHING
+         RETURNING id`,
+        [externalRef, payloadHash],
+      ),
     );
     if (inserted.rows.length === 0) {
       return { status: 'duplicate_ignored', externalReference: externalRef };

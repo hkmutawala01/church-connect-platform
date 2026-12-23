@@ -1,5 +1,5 @@
 import { DEFAULT_ROLE_TEMPLATES, PERMISSION_CATALOG } from '@church-connect/permissions';
-import { hashPassword } from '@church-connect/auth';
+import { generateOpaqueToken, hashPassword, sha256Hex } from '@church-connect/auth';
 import type { DatabaseHandle } from './client';
 import { withTenantContext } from './client';
 
@@ -57,11 +57,12 @@ const DEFAULT_PLANS = [
  * initial tenant configuration placeholders for HKM Ministries.
  * Does NOT invent real branches, members, staff identities, or financial figures.
  */
-export async function seedBaseline(db: DatabaseHandle, options: SeedOptions = {}): Promise<{ tenantId: string }> {
+export async function seedBaseline(db: DatabaseHandle, options: SeedOptions = {}): Promise<{ tenantId: string; inviteToken?: string }> {
   const tenantSlug = options.initialTenantSlug ?? process.env.INITIAL_TENANT_SLUG ?? 'hkm-ministries';
   const tenantName = options.initialTenantName ?? process.env.INITIAL_TENANT_NAME ?? 'HKM Ministries';
   const timezone = options.initialTenantTimezone ?? process.env.INITIAL_TENANT_TIMEZONE ?? 'Africa/Nairobi';
   const currency = (options.initialTenantCurrency ?? process.env.INITIAL_TENANT_CURRENCY ?? 'KES').toUpperCase();
+  let inviteToken: string | undefined;
 
   // 1. Subscription plans
   let growthPlanId = '';
@@ -238,16 +239,33 @@ export async function seedBaseline(db: DatabaseHandle, options: SeedOptions = {}
       );
     }
 
-    // Optional invited initial owner account (only if password or email provided explicitly)
+    // Optional invited initial owner account (only if email provided explicitly)
     if (options.initialAdminInviteEmail) {
       const passwordHash = options.bootstrapPassword ? await hashPassword(options.bootstrapPassword) : null;
+      const token = passwordHash ? null : generateOpaqueToken(32);
+      if (token) {
+        inviteToken = token;
+      }
+      const inviteExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
       const userRes = await tx.query<{ id: string }>(
-        `INSERT INTO users (email, password_hash, status)
-         VALUES ($1, $2, $3)
+        `INSERT INTO users (email, password_hash, status, invite_token_hash, invite_expires_at)
+         VALUES ($1, $2, $3, $4, $5)
          ON CONFLICT (email) DO UPDATE SET email = EXCLUDED.email
          RETURNING id`,
-        [options.initialAdminInviteEmail.toLowerCase(), passwordHash, passwordHash ? 'active' : 'invited'],
+        [
+          options.initialAdminInviteEmail.toLowerCase(),
+          passwordHash,
+          passwordHash ? 'active' : 'invited',
+          token ? sha256Hex(token) : null,
+          token ? inviteExpiresAt : null,
+        ],
       );
+      if (token) {
+        await tx.query(
+          "UPDATE users SET invite_token_hash = $1, invite_expires_at = $2, status = 'invited', password_hash = NULL WHERE id = $3",
+          [sha256Hex(token), inviteExpiresAt, userRes.rows[0]!.id],
+        );
+      }
       const userId = userRes.rows[0]!.id;
       await tx.query(
         `INSERT INTO user_profiles (user_id, first_name, last_name)
@@ -265,5 +283,5 @@ export async function seedBaseline(db: DatabaseHandle, options: SeedOptions = {}
     }
   });
 
-  return { tenantId };
+  return { tenantId, inviteToken };
 }

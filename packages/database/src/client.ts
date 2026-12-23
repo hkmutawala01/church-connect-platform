@@ -102,6 +102,26 @@ export async function withPlatformContext<T>(
 }
 
 /**
+ * Narrowly scoped transaction context for unauthenticated provider webhooks
+ * (e.g. payment callbacks). Only allows global provider rows with no tenant_id.
+ */
+export async function withProviderContext<T>(
+  db: DatabaseHandle,
+  fn: (tx: SqlExecutor) => Promise<T>,
+  options: { switchRole?: boolean } = {},
+): Promise<T> {
+  return db.withTransaction(async (tx) => {
+    if (options.switchRole) {
+      await tx.query('SET LOCAL ROLE app_runtime');
+    }
+    await tx.query("SELECT set_config('app.current_scope', 'provider', true)");
+    await tx.query("SELECT set_config('app.current_tenant_id', '', true)");
+    await tx.query("SELECT set_config('app.current_user_id', '', true)");
+    return fn(tx);
+  });
+}
+
+/**
  * Narrowly scoped transaction context solely for resolving an authenticated user's
  * active tenant memberships without bypassing RLS on other users or tables.
  */

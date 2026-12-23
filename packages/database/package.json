@@ -18,6 +18,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "migrate": "node dist/migrate.js",
+    "bootstrap:runtime": "node dist/bootstrap-runtime.js",
     "seed": "node dist/seed.js",
     "seed:demo": "node dist/seed-demo.js",
     "verify:rls": "node dist/verify-rls.js",

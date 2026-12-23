@@ -24,6 +24,7 @@ cp .env.example .env
 pnpm install
 docker compose -f infrastructure/container/compose.yaml up -d
 pnpm db:migrate
+pnpm db:bootstrap-runtime
 pnpm db:seed
 pnpm db:verify-rls
 pnpm build
@@ -40,7 +41,8 @@ For Podman environments, replace `docker compose` with `podman compose`.
 | `pnpm typecheck` | Run TypeScript typechecking across the workspace |
 | `pnpm test` | Run automated unit and integration tests |
 | `pnpm db:migrate` | Apply versioned SQL migrations |
-| `pnpm db:seed` | Seed platform plans, permissions, role templates, and HKM tenant config |
+| `pnpm db:bootstrap-runtime` | Create/verify the non-owner NOBYPASSRLS runtime login role referenced by `DATABASE_URL` |
+| `pnpm db:seed` | Seed platform plans, permissions, role templates, and HKM tenant config (prints owner invite token when no bootstrap password is set) |
 | `pnpm db:verify-rls` | Verify PostgreSQL row-level security isolation and ledger triggers |
 
 ## External Integration State

@@ -13,6 +13,9 @@ async function main() {
       bootstrapPassword: process.env.INITIAL_ADMIN_BOOTSTRAP_PASSWORD,
     });
     console.log(`Baseline seed complete. Initial tenant ID: ${result.tenantId}`);
+    if (result.inviteToken) {
+      console.log(`Initial owner invite token (single-use, expires in 7 days): ${result.inviteToken}`);
+    }
   } finally {
     await db.close();
   }

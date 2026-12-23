@@ -1,11 +1,32 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ChurchConnectApiClient } from '@church-connect/api-client';
 import type { AuthenticatedPrincipal, SubscriptionPlanSummary, TenantSummary } from '@church-connect/types';
 import { AlertBanner, Badge, Button, Card, EmptyState, Field, inputStyle, type NavItem, PortalShell, StatCard } from '@church-connect/ui';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000/api/v1';
+
+const readSession = (key: string): string | null => {
+  try {
+    return typeof window === 'undefined' ? null : window.sessionStorage.getItem(key);
+  } catch {
+    return null;
+  }
+};
+const writeSession = (key: string, value: string | null): void => {
+  try {
+    if (typeof window === 'undefined') return;
+    if (value) window.sessionStorage.setItem(key, value);
+    else window.sessionStorage.removeItem(key);
+  } catch {
+    // ignore storage failures (private mode)
+  }
+};
+const clearClientSession = (): void => {
+  writeSession('cc_access_token', null);
+  writeSession('cc_refresh_token', null);
+};
 
 const NAV_ITEMS: NavItem[] = [
   { id: 'overview', label: 'Platform Overview' },
@@ -17,7 +38,6 @@ const NAV_ITEMS: NavItem[] = [
 ];
 
 export default function PlatformConsolePage() {
-  const [accessToken, setAccessToken] = useState<string | null>(null);
   const [principal, setPrincipal] = useState<AuthenticatedPrincipal | null>(null);
   const [active, setActive] = useState('overview');
   const [error, setError] = useState<string | null>(null);
@@ -25,6 +45,7 @@ export default function PlatformConsolePage() {
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [totpCode, setTotpCode] = useState('');
 
   const [overview, setOverview] = useState<Record<string, unknown> | null>(null);
   const [tenants, setTenants] = useState<TenantSummary[]>([]);
@@ -39,10 +60,38 @@ export default function PlatformConsolePage() {
     () =>
       new ChurchConnectApiClient({
         baseUrl: API_URL,
-        getAccessToken: () => accessToken,
+        getAccessToken: () => readSession('cc_access_token'),
+        getRefreshToken: () => readSession('cc_refresh_token'),
+        onTokensRefreshed: (tokens) => {
+          writeSession('cc_access_token', tokens.accessToken);
+          writeSession('cc_refresh_token', tokens.refreshToken);
+        },
       }),
-    [accessToken],
+    [],
   );
+
+  useEffect(() => {
+    if (!readSession('cc_access_token')) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const restored = await api.me();
+        if (cancelled) return;
+        if (!restored.isPlatformOperator) {
+          clearClientSession();
+          return;
+        }
+        setPrincipal(restored);
+        await refresh(api);
+      } catch {
+        clearClientSession();
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api]);
 
   async function refresh(client: ChurchConnectApiClient) {
     const [o, t, p, a, inv] = await Promise.all([
@@ -63,15 +112,16 @@ export default function PlatformConsolePage() {
     e.preventDefault();
     setError(null);
     try {
-      const res = await api.login({ email, password });
+      const res = await api.login({ email, password, totpCode: totpCode.trim() || undefined });
       if (!res.principal.isPlatformOperator) {
         setError('This console requires a platform operator account.');
         return;
       }
-      setAccessToken(res.tokens.accessToken);
+      writeSession('cc_access_token', res.tokens.accessToken);
+      writeSession('cc_refresh_token', res.tokens.refreshToken);
       setPrincipal(res.principal);
-      const client = new ChurchConnectApiClient({ baseUrl: API_URL, getAccessToken: () => res.tokens.accessToken });
-      await refresh(client);
+      setTotpCode('');
+      await refresh(api);
     } catch (err) {
       setError((err as Error).message);
     }
@@ -89,7 +139,12 @@ export default function PlatformConsolePage() {
         planCode: newTenant.planCode,
         ownerEmail: newTenant.ownerEmail || undefined,
       });
-      setNotice(`Onboarded independent tenant "${created.name}" (${created.slug}).`);
+      const inviteToken = (created as unknown as { ownerInviteToken?: string }).ownerInviteToken;
+      setNotice(
+        inviteToken
+          ? `Onboarded "${created.name}" (${created.slug}). Owner invite token (share securely, single use): ${inviteToken}`
+          : `Onboarded independent tenant "${created.name}" (${created.slug}).`,
+      );
       setNewTenant({ name: '', slug: '', currency: 'KES', planCode: 'starter', ownerEmail: '' });
       await refresh(api);
     } catch (err) {
@@ -127,6 +182,16 @@ export default function PlatformConsolePage() {
           <form onSubmit={handleLogin} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             <Field label="Operator Email"><input style={inputStyle} type="email" value={email} onChange={(e) => setEmail(e.target.value)} required /></Field>
             <Field label="Password"><input style={inputStyle} type="password" value={password} onChange={(e) => setPassword(e.target.value)} required /></Field>
+            <Field label="Authenticator code (only if MFA enabled)">
+              <input
+                style={inputStyle}
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={6}
+                value={totpCode}
+                onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, ''))}
+              />
+            </Field>
             <Button type="submit">Sign In</Button>
             {error && <AlertBanner tone="danger" title="Access Denied">{error}</AlertBanner>}
           </form>
@@ -147,7 +212,18 @@ export default function PlatformConsolePage() {
       headerRight={
         <>
           <Badge tone="accent">Platform Operator</Badge>
-          <Button variant="outline" size="sm" onClick={() => { setPrincipal(null); setAccessToken(null); }}>Sign Out</Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              const rt = readSession('cc_refresh_token');
+              void api.logout(rt ?? undefined).catch(() => undefined);
+              clearClientSession();
+              setPrincipal(null);
+            }}
+          >
+            Sign Out
+          </Button>
         </>
       }
     >

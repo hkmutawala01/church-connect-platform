@@ -1,0 +1,10 @@
+apiVersion: 1
+providers:
+  - name: church-connect
+    orgId: 1
+    folder: CHURCH CONNECT
+    type: file
+    disableDeletion: true
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards

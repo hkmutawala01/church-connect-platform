@@ -1,0 +1,14 @@
+.git
+.turbo
+node_modules
+**/node_modules
+**/.next
+**/dist
+**/tsconfig.tsbuildinfo
+.env
+.env.*
+!.env.example
+PRODUCTION MD.txt
+backups
+coverage
+*.log

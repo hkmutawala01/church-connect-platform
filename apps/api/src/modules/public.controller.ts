@@ -8,6 +8,13 @@ import {
 import { Public } from '../common/auth.guard';
 import { DatabaseService } from '../common/database.service';
 import { DomainError } from '../common/errors';
+import {
+  serializeBranch,
+  serializeEvent,
+  serializeFund,
+  serializeMinistry,
+  serializeService,
+} from '../common/serializers';
 
 @ApiTags('public')
 @Public()
@@ -93,11 +100,11 @@ export class PublicSiteController {
           fontFamily: b?.font_family ?? 'Inter',
           themeMode: b?.theme_mode ?? 'light',
         },
-        services: servicesRes.rows,
-        ministries: ministriesRes.rows,
-        events: eventsRes.rows,
-        branches: branchesRes.rows,
-        funds: fundsRes.rows,
+        services: servicesRes.rows.map((r) => serializeService(r as Record<string, any>)),
+        ministries: ministriesRes.rows.map((r) => serializeMinistry(r as Record<string, any>)),
+        events: eventsRes.rows.map((r) => serializeEvent(r as Record<string, any>)),
+        branches: branchesRes.rows.map((r) => serializeBranch(r as Record<string, any>)),
+        funds: fundsRes.rows.map((r) => serializeFund(r as Record<string, any>)),
         cmsPages: cmsRes.rows,
         integrationState: {
           mpesa: mpesaRes.rows[0]?.status ?? 'pending_configuration',
@@ -111,9 +118,9 @@ export class PublicSiteController {
     const tenant = await this.resolveActiveTenant(slug);
     return this.database.withTenant(tenant.id, async (tx) => {
       const res = await tx.query(
-        "SELECT id, title, description, location, starts_at, ends_at, capacity FROM events WHERE is_public = TRUE AND status = 'published' ORDER BY starts_at LIMIT 50",
+        "SELECT id, tenant_id, branch_id, title, description, location, starts_at, ends_at, capacity, is_public, status FROM events WHERE is_public = TRUE AND status = 'published' ORDER BY starts_at LIMIT 50",
       );
-      return res.rows;
+      return res.rows.map((r) => serializeEvent(r as Record<string, any>));
     });
   }
 

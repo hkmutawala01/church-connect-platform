@@ -38,10 +38,11 @@ export class EntitlementGuard implements CanActivate {
     const sub = await this.database.withTenant(tenantId, async (tx) => {
       const res = await tx.query<{
         status: string;
+        period_end: string | null;
         features_json: string[];
         feature_overrides_json: string[];
       }>(
-        `SELECT ts.status, sp.features_json, ts.feature_overrides_json
+        `SELECT ts.status, ts.period_end, sp.features_json, ts.feature_overrides_json
          FROM tenant_subscriptions ts
          INNER JOIN subscription_plans sp ON sp.id = ts.plan_id
          ORDER BY ts.created_at DESC
@@ -55,6 +56,13 @@ export class EntitlementGuard implements CanActivate {
         HttpStatus.PAYMENT_REQUIRED,
         'SUBSCRIPTION_INACTIVE',
         'Active subscription is required for this feature.',
+      );
+    }
+    if (sub.period_end && new Date(sub.period_end).getTime() < Date.now()) {
+      throw new DomainError(
+        HttpStatus.PAYMENT_REQUIRED,
+        'SUBSCRIPTION_EXPIRED',
+        'Subscription period has ended; renewal is required for this feature.',
       );
     }
 

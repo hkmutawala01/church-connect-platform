@@ -3,10 +3,25 @@ FROM node:22-alpine AS builder
 ARG APP_NAME
 WORKDIR /app
 RUN corepack enable && corepack prepare pnpm@12.18.0 --activate
-COPY package.json pnpm-workspace.yaml turbo.json tsconfig.base.json ./
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml turbo.json tsconfig.base.json ./
+COPY packages/config/package.json packages/config/
+COPY packages/types/package.json packages/types/
+COPY packages/validation/package.json packages/validation/
+COPY packages/permissions/package.json packages/permissions/
+COPY packages/auth/package.json packages/auth/
+COPY packages/database/package.json packages/database/
+COPY packages/api-client/package.json packages/api-client/
+COPY packages/design-system/package.json packages/design-system/
+COPY packages/ui/package.json packages/ui/
+COPY apps/api/package.json apps/api/
+COPY apps/web/package.json apps/web/
+COPY apps/admin/package.json apps/admin/
+COPY apps/pastor/package.json apps/pastor/
+COPY apps/platform-console/package.json apps/platform-console/
+COPY apps/mobile/package.json apps/mobile/
+RUN pnpm install --frozen-lockfile
 COPY packages ./packages
 COPY apps/${APP_NAME} ./apps/${APP_NAME}
-RUN pnpm install --no-frozen-lockfile
 RUN pnpm --filter @church-connect/${APP_NAME}... build
 
 FROM node:22-alpine AS runtime
@@ -14,8 +29,8 @@ ARG APP_NAME
 ENV NODE_ENV=production
 ENV APP_DIR=apps/${APP_NAME}
 WORKDIR /app
-RUN addgroup -S appgroup && adduser -S appuser -G appgroup
+RUN addgroup -S -g 1000 appgroup && adduser -S -u 1000 -G appgroup appuser
 COPY --from=builder /app /app
-USER appuser
+USER 1000:1000
 EXPOSE 3000
 CMD ["sh", "-c", "cd ${APP_DIR} && ../../node_modules/.bin/next start -p 3000 -H 0.0.0.0"]

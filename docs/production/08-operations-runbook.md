@@ -4,19 +4,21 @@
 
 ## 1. Local Development
 
-1. Copy `.env.example` to `.env` and populate non-placeholder secrets.
+1. Copy `.env.example` to `.env` and replace **all** secret placeholders (production rejects `replace-with`/`change-me`/`dev-only` values).
 2. Start core backing services using either Podman Compose or Docker Compose:
    ```sh
    docker compose -f infrastructure/container/compose.yaml up -d
    # or
    podman compose -f infrastructure/container/compose.yaml up -d
    ```
-3. Install dependencies and run migrations + controlled initial seed:
+3. Install dependencies and run migrations + runtime-role bootstrap + controlled initial seed:
    ```sh
    pnpm install
    pnpm db:migrate
+   pnpm db:bootstrap-runtime
    pnpm db:seed
    ```
+   `db:bootstrap-runtime` creates/verifies the `LOGIN NOSUPERUSER NOBYPASSRLS` runtime role referenced by `DATABASE_URL` and grants it `app_runtime`. `db:seed` prints a single-use owner invite token (7-day expiry) when `INITIAL_ADMIN_BOOTSTRAP_PASSWORD` is not set; redeem it via `POST /api/v1/auth/accept-invite`.
 4. Verify PostgreSQL row-level security isolation and accounting triggers:
    ```sh
    pnpm db:verify-rls
@@ -36,8 +38,8 @@ Default local ports:
 
 ## 2. Production Deployment Architecture
 
-- Container images built from `infrastructure/container/Containerfile.api` (reproducible `--frozen-lockfile`) and `infrastructure/container/Containerfile.web` (`--build-arg APP_NAME=<web|admin|pastor|platform-console>`), all multi-stage non-root runtime users.
-- CI pipeline defined in `.woodpecker.yml` (install, typecheck, test, RLS verification, build).
+- Container images built from `infrastructure/container/Containerfile.api` (reproducible `--frozen-lockfile`) and `infrastructure/container/Containerfile.web` (`--build-arg APP_NAME=<web|admin|pastor|platform-console>`, also frozen lockfile), all multi-stage non-root numeric (`1000:1000`) runtime users; `.dockerignore` excludes `node_modules`, `.next`, `dist`, and `.env`.
+- CI pipeline defined in `.woodpecker.yml` (frozen install, typecheck + build, test + RLS verification).
 - Cluster orchestration manifests under `infrastructure/kubernetes/` (`kustomization.yaml`, `api.yaml`, `web-apps.yaml`, `network-policy.yaml`).
 - Infrastructure provisioning templates under `infrastructure/opentofu/`.
 - Observability stack under `infrastructure/monitoring/` (`prometheus.yml`, `otel-collector.yaml`, `grafana-dashboard.json`).
@@ -54,11 +56,10 @@ Executed against real PostgreSQL 18 using a non-owner runtime login role (`NOSUP
 
 ## 3. Backup & Restoration Drill Procedure
 
-1. Daily encrypted `pg_dump --format=custom` snapshot written to isolated off-site S3-compatible bucket with lifecycle retention.
+1. Daily `pg_dump --format=custom` snapshot encrypted with `openssl enc -aes-256-cbc -pbkdf2` using `BACKUP_ENCRYPTION_PASSPHRASE` (the script refuses plaintext output unless `ALLOW_PLAINTEXT_BACKUP=true` is explicitly set for a local drill), written to an isolated off-site S3-compatible bucket with lifecycle retention.
 2. Weekly automated restore into an ephemeral PostgreSQL instance, followed by:
    - Row count comparison across key domains (`tenants`, `members`, `journal_entries`, `audit_logs`).
-   - Execution of `pnpm db:verify-rls` to verify policies remain active after restore.
-   - Verification of balanced trial balance (`SUM(debit) = SUM(credit)`).
+   - Verification of balanced trial balance (`SUM(debit) = SUM(credit)`) and a fresh `pnpm db:verify-rls` run against the restored migration baseline.
 3. Record restoration duration (RTO), data point timestamp (RPO), operator, and checksum in release logs.
 
 ## 4. Incident Response Checklist

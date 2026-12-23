@@ -3,13 +3,15 @@ import { NestFactory } from '@nestjs/core';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import helmet from 'helmet';
 import { AppModule } from './app.module';
-import { getEnv } from './common/env';
+import { getEnv, getTrustProxySetting } from './common/env';
 import { GlobalExceptionFilter } from './common/errors';
 import { createRateLimitMiddleware, requestIdMiddleware } from './common/security.middleware';
 
 async function bootstrap() {
   const env = getEnv();
   const app = await NestFactory.create(AppModule);
+  const expressInstance = app.getHttpAdapter().getInstance() as { set: (key: string, value: unknown) => void };
+  expressInstance.set('trust proxy', getTrustProxySetting());
 
   app.use(requestIdMiddleware);
   app.use(createRateLimitMiddleware());

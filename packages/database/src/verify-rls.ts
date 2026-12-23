@@ -5,6 +5,7 @@ import {
   type SqlExecutor,
   withAuthLookupContext,
   withPlatformContext,
+  withProviderContext,
   withTenantContext,
 } from './client';
 import { seedBaseline } from './seed-baseline';
@@ -213,13 +214,17 @@ export async function runRlsVerification(): Promise<void> {
       ),
     );
 
-    // 7. Duplicate payment callback reference blocked
-    await db.query(
-      "INSERT INTO payment_callbacks (provider, external_reference, payload_hash, verified) VALUES ('mpesa_daraja', 'MPESA-REF-001', 'abc', TRUE)",
+    // 7. Duplicate payment callback reference blocked (provider scope allows only tenant-less callback rows)
+    await withProviderContext(db, (tx) =>
+      tx.query(
+        "INSERT INTO payment_callbacks (provider, external_reference, payload_hash, verified) VALUES ('mpesa_daraja', 'MPESA-REF-001', 'abc', TRUE)",
+      ),
     );
     await expectError('duplicate payment callback reference rejected', () =>
-      db.query(
-        "INSERT INTO payment_callbacks (provider, external_reference, payload_hash, verified) VALUES ('mpesa_daraja', 'MPESA-REF-001', 'abc', TRUE)",
+      withProviderContext(db, (tx) =>
+        tx.query(
+          "INSERT INTO payment_callbacks (provider, external_reference, payload_hash, verified) VALUES ('mpesa_daraja', 'MPESA-REF-001', 'abc', TRUE)",
+        ),
       ),
     );
 
@@ -343,6 +348,78 @@ export async function runRlsVerification(): Promise<void> {
       ),
     );
     console.log('PASS: worship_plans and platform_invoices RLS strictly enforced');
+
+    // 12. Migration 0005: hardening RLS on remaining tables
+    await withTenantContext(db, tenantA, (tx) =>
+      tx.query(
+        "INSERT INTO device_tokens (tenant_id, user_id, platform, token) VALUES ($1, $2, 'android', 'device-token-a')",
+        [tenantA, userA],
+      ),
+    );
+    const deviceSeenByB = await withTenantContext(
+      db,
+      tenantB,
+      (tx) => tx.query('SELECT id FROM device_tokens'),
+      { switchRole: true },
+    );
+    assert(deviceSeenByB.rows.length === 0, 'Tenant B must not read Tenant A device tokens.');
+
+    await withTenantContext(db, tenantA, (tx) =>
+      tx.query(
+        "INSERT INTO payment_callbacks (tenant_id, provider, external_reference, payload_hash, verified) VALUES ($1, 'mpesa_daraja', 'TENANT-A-CB', 'h', TRUE)",
+        [tenantA],
+      ),
+    );
+    const tenantCallbackSeenByB = await withTenantContext(
+      db,
+      tenantB,
+      (tx) => tx.query('SELECT id FROM payment_callbacks'),
+      { switchRole: true },
+    );
+    assert(tenantCallbackSeenByB.rows.length === 0, 'Tenant B must not read Tenant A payment callbacks.');
+    const globalCallbackSeenByTenant = await withTenantContext(
+      db,
+      tenantA,
+      (tx) => tx.query("SELECT id FROM payment_callbacks WHERE external_reference = 'MPESA-REF-001'"),
+      { switchRole: true },
+    );
+    assert(globalCallbackSeenByTenant.rows.length === 0, 'Tenant scope must not read provider-global callbacks.');
+
+    await withTenantContext(db, tenantA, (tx) =>
+      tx.query(
+        "INSERT INTO audit_log_events (audit_log_id, field_name, before_value, after_value) VALUES ($1, 'status', 'new', 'active')",
+        [logRes.rows[0]!.id],
+      ),
+    );
+    const auditEventsSeenByB = await withTenantContext(
+      db,
+      tenantB,
+      (tx) => tx.query('SELECT id FROM audit_log_events'),
+      { switchRole: true },
+    );
+    assert(auditEventsSeenByB.rows.length === 0, 'Tenant B must not read Tenant A audit log events.');
+
+    await withTenantContext(db, tenantA, (tx) =>
+      tx.query(
+        "INSERT INTO roles (tenant_id, slug, name, scope, is_system) VALUES ($1, 'branch_custom', 'Custom', 'branch', FALSE)",
+        [tenantA],
+      ),
+    );
+    const roleSeenByB = await withTenantContext(
+      db,
+      tenantB,
+      (tx) => tx.query("SELECT id FROM roles WHERE slug = 'branch_custom'"),
+      { switchRole: true },
+    );
+    assert(roleSeenByB.rows.length === 0, 'Tenant B must not read Tenant A custom roles.');
+    const systemRolesSeen = await withTenantContext(
+      db,
+      tenantB,
+      (tx) => tx.query("SELECT id FROM roles WHERE tenant_id IS NULL AND slug = 'member'"),
+      { switchRole: true },
+    );
+    assert(systemRolesSeen.rows.length === 1, 'System role templates must remain globally readable.');
+    console.log('PASS: 0005 RLS hardening covers device_tokens, payment_callbacks, audit_log_events, and roles');
 
     console.log('\nALL POSTGRESQL RLS & INTEGRITY CHECKS PASSED.');
   } finally {

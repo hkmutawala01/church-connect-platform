@@ -66,19 +66,47 @@ export const paginationSchema = z.object({
   offset: z.coerce.number().int().min(0).default(0),
 });
 
+export const passwordSchema = z
+  .string()
+  .min(10, 'Password must be at least 10 characters.')
+  .max(128)
+  .regex(/[A-Z]/, 'Password must include an uppercase letter.')
+  .regex(/[a-z]/, 'Password must include a lowercase letter.')
+  .regex(/[0-9]/, 'Password must include a number.');
+
 export const registerSchema = z.object({
   email: z.string().trim().email().max(255),
-  password: z
-    .string()
-    .min(10, 'Password must be at least 10 characters.')
-    .max(128)
-    .regex(/[A-Z]/, 'Password must include an uppercase letter.')
-    .regex(/[a-z]/, 'Password must include a lowercase letter.')
-    .regex(/[0-9]/, 'Password must include a number.'),
+  password: passwordSchema,
   firstName: z.string().trim().min(1).max(100),
   lastName: z.string().trim().min(1).max(100),
   phone: z.string().trim().min(7).max(20).transform(normalizePhone).optional(),
   tenantSlug: tenantSlugSchema.optional(),
+});
+
+export const acceptInviteSchema = z.object({
+  token: z.string().trim().min(20).max(200),
+  password: passwordSchema,
+  firstName: z.string().trim().min(1).max(100),
+  lastName: z.string().trim().min(1).max(100),
+  phone: z.string().trim().min(7).max(20).transform(normalizePhone).optional(),
+});
+
+export const createMembershipSchema = z.object({
+  email: z.string().trim().email().max(255),
+  roleSlug: z.string().trim().min(2).max(60),
+  branchId: z.string().uuid().nullable().optional(),
+  status: z.enum(['active', 'invited']).default('invited'),
+});
+
+export const updateMembershipSchema = z.object({
+  roleSlug: z.string().trim().min(2).max(60).optional(),
+  branchId: z.string().uuid().nullable().optional(),
+  status: z.enum(['active', 'invited', 'suspended']).optional(),
+});
+
+export const mfaEnrollSchema = z.object({
+  password: z.string().min(1),
+  totpCode: z.string().regex(/^\d{6}$/).optional(),
 });
 
 export const loginSchema = z.object({

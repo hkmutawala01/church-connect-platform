@@ -48,6 +48,6 @@ No shared component, database schema, or API service may hardcode tenant-specifi
 
 - **Security:** TLS in transit, encryption at rest for sensitive storage and pastoral notes, scrypt password hashing (or OIDC via Keycloak), timing-safe comparisons, rate limiting, strict input validation, structured audit trails.
 - **Integrity:** Zero floating-point money; database-enforced foreign keys, composite tenant constraints, and balanced-journal triggers.
-- **Observability:** Structured JSON logs, Prometheus `/metrics`, OpenTelemetry hooks, liveness and readiness probes.
+- **Observability:** Prometheus `/metrics`, correlation `X-Request-Id` propagation into audit logs, liveness and readiness probes (`/health/ready` returns 503 when the database is unreachable). Structured JSON logging and OpenTelemetry export hooks are still pending (collector config exists but is not wired to the API).
 - **Portability & Standards:** Containerized OCI images, declarative Kubernetes manifests, OpenTofu infrastructure definitions, REST + OpenAPI 3 specification.
 - **Accessibility & Performance:** Accessible contrast, keyboard-friendly navigation, semantic HTML, responsive web layouts, low-bandwidth mobile API payloads, offline SQLite attendance queue for intermittent connectivity.

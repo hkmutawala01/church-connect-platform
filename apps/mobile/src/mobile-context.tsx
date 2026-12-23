@@ -1,9 +1,10 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { ChurchConnectApiClient } from '@church-connect/api-client';
 import type { AuthenticatedPrincipal, PublicSitePayload } from '@church-connect/types';
 import {
   clearSession,
   getAccessToken,
+  getRefreshToken,
   getSelectedTenantSlug,
   saveSelectedTenantSlug,
   saveSessionTokens,
@@ -28,20 +29,28 @@ const MobileContext = createContext<MobileContextValue | null>(null);
 
 export function MobileProvider({ children }: { children: React.ReactNode }) {
   const [tenantSlug, setTenantSlug] = useState('hkm-ministries');
-  const [accessToken, setAccessToken] = useState<string | null>(null);
   const [site, setSite] = useState<PublicSitePayload | null>(null);
   const [principal, setPrincipal] = useState<AuthenticatedPrincipal | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const accessTokenRef = useRef<string | null>(null);
+  const refreshTokenRef = useRef<string | null>(null);
+  const activeTenantIdRef = useRef<string | null>(null);
 
   const api = useMemo(
     () =>
       new ChurchConnectApiClient({
         baseUrl: API_BASE_URL,
-        getAccessToken: () => accessToken,
-        getTenantId: () => principal?.activeTenantId ?? null,
+        getAccessToken: () => accessTokenRef.current,
+        getTenantId: () => activeTenantIdRef.current,
+        getRefreshToken: () => refreshTokenRef.current,
+        onTokensRefreshed: async (tokens) => {
+          accessTokenRef.current = tokens.accessToken;
+          refreshTokenRef.current = tokens.refreshToken;
+          await saveSessionTokens(tokens.accessToken, tokens.refreshToken);
+        },
       }),
-    [accessToken, principal?.activeTenantId],
+    [],
   );
 
   const loadSite = useCallback(
@@ -63,9 +72,24 @@ export function MobileProvider({ children }: { children: React.ReactNode }) {
       try {
         const savedSlug = await getSelectedTenantSlug();
         const savedToken = await getAccessToken();
+        const savedRefresh = await getRefreshToken();
         if (!active) return;
         setTenantSlug(savedSlug);
-        if (savedToken) setAccessToken(savedToken);
+        if (savedToken) {
+          accessTokenRef.current = savedToken;
+          refreshTokenRef.current = savedRefresh;
+          try {
+            const restored = await api.me();
+            if (active) {
+              activeTenantIdRef.current = restored.activeTenantId;
+              setPrincipal(restored);
+            }
+          } catch {
+            await clearSession();
+            accessTokenRef.current = null;
+            refreshTokenRef.current = null;
+          }
+        }
         await loadSite(savedSlug);
       } finally {
         if (active) setLoading(false);
@@ -74,7 +98,7 @@ export function MobileProvider({ children }: { children: React.ReactNode }) {
     return () => {
       active = false;
     };
-  }, [loadSite]);
+  }, [api, loadSite]);
 
   const selectTenantSlug = useCallback(
     async (slug: string) => {
@@ -91,18 +115,30 @@ export function MobileProvider({ children }: { children: React.ReactNode }) {
     async (email: string, password: string) => {
       setError(null);
       const res = await api.login({ email, password, tenantSlug });
+      accessTokenRef.current = res.tokens.accessToken;
+      refreshTokenRef.current = res.tokens.refreshToken;
+      activeTenantIdRef.current = res.principal.activeTenantId;
       await saveSessionTokens(res.tokens.accessToken, res.tokens.refreshToken);
-      setAccessToken(res.tokens.accessToken);
       setPrincipal(res.principal);
     },
     [api, tenantSlug],
   );
 
   const signOut = useCallback(async () => {
+    const rt = refreshTokenRef.current;
+    if (rt) {
+      try {
+        await api.logout(rt);
+      } catch {
+        // best-effort revocation
+      }
+    }
     await clearSession();
-    setAccessToken(null);
+    accessTokenRef.current = null;
+    refreshTokenRef.current = null;
+    activeTenantIdRef.current = null;
     setPrincipal(null);
-  }, []);
+  }, [api]);
 
   const value = useMemo<MobileContextValue>(
     () => ({

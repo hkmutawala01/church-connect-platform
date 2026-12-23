@@ -107,19 +107,31 @@ export function generateTotpCode(secretBase32: string, timestampMs = Date.now(),
   return (binary % 1_000_000).toString().padStart(6, '0');
 }
 
-export function verifyTotpCode(secretBase32: string, code: string, timestampMs = Date.now(), window = 1): boolean {
+/** Returns the matching TOTP time-step counter, or null when no window matches. */
+export function verifyTotpCodeStep(
+  secretBase32: string,
+  code: string,
+  timestampMs = Date.now(),
+  window = 1,
+): number | null {
   if (!/^\d{6}$/.test(code)) {
-    return false;
+    return null;
   }
   const codeBuf = Buffer.from(code, 'utf8');
+  const baseCounter = Math.floor(timestampMs / 1000 / 30);
   for (let delta = -window; delta <= window; delta += 1) {
-    const candidate = generateTotpCode(secretBase32, timestampMs + delta * 30_000);
+    const step = baseCounter + delta;
+    const candidate = generateTotpCode(secretBase32, step * 30_000);
     const candBuf = Buffer.from(candidate, 'utf8');
     if (timingSafeEqual(codeBuf, candBuf)) {
-      return true;
+      return step;
     }
   }
-  return false;
+  return null;
+}
+
+export function verifyTotpCode(secretBase32: string, code: string, timestampMs = Date.now(), window = 1): boolean {
+  return verifyTotpCodeStep(secretBase32, code, timestampMs, window) !== null;
 }
 
 /** Encrypt confidential fields (e.g. pastoral case notes, TOTP secrets) using AES-256-GCM. */
